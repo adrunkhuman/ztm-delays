@@ -13,6 +13,7 @@ import pytest
 
 DAGS = Path(__file__).resolve().parents[1] / "dags"
 PLANNER_SETTINGS = Path(__file__).resolve().parents[2] / "planner" / "src" / "ztm_planner" / "settings.py"
+PLANNER_WEATHER = Path(__file__).resolve().parents[2] / "planner" / "src" / "ztm_planner" / "weather.py"
 
 
 def _load(name: str) -> types.ModuleType:
@@ -191,6 +192,29 @@ def test_queries_use_the_planner_settings() -> None:
     assert all(f"@{p}" in persistence for p in ("start", "cal_start", "end"))
     assert f"q[SAFE_OFFSET({round(settings.STOP_MISS_TARGET * 1000)})] AS low_s" in persistence
     assert "@cal_start" in queries.live_turnaround("p.d")
+
+
+def test_weather_urls_match_planner_fields_and_pad_archive_bounds() -> None:
+    pipeline = _load("planner_pipeline")
+    spec = importlib.util.spec_from_file_location("planner_weather", PLANNER_WEATHER)
+    assert spec is not None
+    assert spec.loader is not None
+    weather_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(weather_mod)
+    assert tuple(pipeline.WEATHER_FIELDS.split(",")) == weather_mod.HOURLY_FIELDS
+
+    padded = pipeline.weather_archive_url(date(2026, 9, 10), date(2026, 11, 19), max_end=date(2026, 11, 20))
+    assert "start_date=2026-09-08" in padded
+    assert "end_date=2026-11-20" in padded
+    assert f"hourly={pipeline.WEATHER_FIELDS}" in padded
+
+    clamped = pipeline.weather_archive_url(date(2026, 9, 10), date(2026, 11, 20), max_end=date(2026, 11, 20))
+    assert "start_date=2026-09-08" in clamped
+    assert "end_date=2026-11-20" in clamped
+
+    forecast = pipeline.weather_forecast_url(7)
+    assert f"hourly={pipeline.WEATHER_FIELDS}" in forecast
+    assert "past_days=2" in forecast
 
 
 def test_dags_run_weekly_training_and_nightly_scoring_after_the_warehouse() -> None:

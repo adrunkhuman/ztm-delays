@@ -29,9 +29,11 @@ def _resources(tmp_path: Path) -> Resources:
 def test_calendar_matches_the_warehouse_rules() -> None:
     assert calendar.easter_sunday(2026) == date(2026, 4, 5)
     assert calendar.easter_sunday(2024) == date(2024, 3, 31)
-    assert {date(2026, 5, 3), date(2026, 6, 4), date(2026, 4, 6)} <= calendar.holidays(
+    assert {date(2026, 5, 3), date(2026, 6, 4), date(2026, 4, 6), date(2026, 12, 24)} <= calendar.holidays(
         2026
-    )  # Corpus Christi, Easter Monday
+    )  # Corpus Christi, Easter Monday, Christmas Eve (holiday from 2025)
+    assert date(2025, 12, 24) in calendar.holidays(2025)
+    assert date(2024, 12, 24) not in calendar.holidays(2024)
     assert calendar.day_type(date(2026, 9, 26), holiday=False) == calendar.SATURDAY
     assert calendar.day_type(date(2026, 9, 23), holiday=True) == calendar.SUNDAY_HOLIDAY
     assert [calendar.time_band(h, weekday=True) for h in (2, 8, 12, 25)] == ["night", "peak", "other", "night"]
@@ -65,17 +67,37 @@ def test_lookup_shrinks_sparse_cells_and_new_posts_inherit_their_group(tmp_path:
 
 def test_weather_features_roll_over_hours(tmp_path: Path) -> None:
     path = tmp_path / "w.json"
-    times = [f"2026-09-01T{h:02d}:00" for h in range(6)]
+    hours = 16
+    times = [f"2026-09-01T{h:02d}:00" for h in range(hours)]
+    precip: list[float | None] = [0.0] * hours
+    precip[1] = 0.5
+    precip[15] = None  # missing trailing archive hour must stay NULL, not become dry 0
+    snow: list[float | None] = [0.0] * hours
+    snow[15] = None
+    snow_depth: list[float | None] = [0.0] * hours
+    snow_depth[14] = 0.05  # dry hour with snow on the ground still carries freeze risk
+    snow_depth[15] = None
+    temp: list[float | None] = [0.5] * hours
+    temp[15] = None
+    wind: list[float | None] = [5.0] * hours
+    wind[15] = None
     path.write_text(json.dumps({"hourly": {
-        "time": times, "precipitation": [0, 0.5, 0, 0, 0, 0], "snowfall": [0] * 6,
-        "temperature_2m": [0.5] * 6, "wind_speed_10m": [5] * 6,
+        "time": times, "precipitation": precip, "snowfall": snow, "snow_depth": snow_depth,
+        "temperature_2m": temp, "wind_speed_10m": wind,
     }}))  # fmt: skip
     con = duckdb.connect()
     weather.load(con, path)
-    rows = con.execute("select precip_3h, hours_since_rain, freeze_risk from weather order by wx_ts").fetchall()
-    assert [r[0] for r in rows] == [0, 0.5, 0.5, 0.5, 0, 0]
-    assert [r[1] for r in rows] == [168, 0, 1, 2, 3, 4]
-    assert all(r[2] == 1 for r in rows[1:])  # wet within 6 h and at most 1 °C
+    rows = con.execute(
+        "select precip, precip_3h, snow_24h, temp, wind, freeze_risk, hours_since_rain, snow_depth "
+        "from weather order by wx_ts"
+    ).fetchall()
+    assert [r[1] for r in rows[:6]] == [0, 0.5, 0.5, 0.5, 0, 0]
+    assert [r[6] for r in rows[:6]] == [168, 0, 1, 2, 3, 4]
+    assert rows[0][5] == 0
+    assert all(r[5] == 1 for r in rows[1:13])  # wet within 12 h and at most 1 °C
+    assert rows[13][5] == 0  # 12 h after rain, dry and bare ground
+    assert rows[14][5] == 1 and rows[14][7] == 0.05  # snow on the ground at <= 1 °C
+    assert all(value is None for value in rows[15])  # missing archive hour stays NULL across all weather features
 
 
 def test_gtfs_splits_modelled_and_timetable_modes(tmp_path: Path, world: dict[str, Path]) -> None:

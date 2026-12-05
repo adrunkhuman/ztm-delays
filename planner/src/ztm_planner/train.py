@@ -102,6 +102,7 @@ def train(inputs: TrainInputs, workdir: Path, out_dir: Path, version: str, resou
         "segments": total,
         "lightgbm_rows_per_mille": per_mille,
         "rounds": rounds,
+        "features": list(model.FEATURES),
         "metrics": metrics,
     }
     bundle.write(con, out_dir, booster, meta, inputs.stop_slots, inputs.stop_eps)

@@ -29,6 +29,8 @@ def easter_sunday(year: int) -> date:
 def holidays(year: int) -> set[date]:
     """Public holidays used by the warehouse's is_holiday flag."""
     fixed = {(1, 1), (1, 6), (5, 1), (5, 3), (8, 15), (11, 1), (11, 11), (12, 25), (12, 26)}
+    if year >= 2025:
+        fixed.add((12, 24))  # Christmas Eve became a public holiday in 2025
     easter = easter_sunday(year)
     movable = {easter, easter + timedelta(days=1), easter + timedelta(days=49), easter + timedelta(days=60)}
     return {date(year, m, d) for m, d in fixed} | movable

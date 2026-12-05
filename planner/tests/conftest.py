@@ -146,6 +146,7 @@ def write_weather(path: Path, start: date, end: date) -> None:
         "time": [t.strftime("%Y-%m-%dT%H:%M") for t in times],
         "precipitation": [1.2 if t.hour == 14 else 0.0 for t in times],
         "snowfall": [0.0] * hours,
+        "snow_depth": [0.0] * hours,
         "temperature_2m": [12.0] * hours,
         "wind_speed_10m": [9.0] * hours,
     }}))  # fmt: skip
