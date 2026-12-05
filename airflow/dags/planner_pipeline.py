@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,9 @@ LIVE_CALIBRATION_BLOB = "planner/live/calibration.json"
 # Geofabrik's regional extract (~300 MB, refreshed daily); it covers every ZTM stop.
 OSM_PBF_URL = "https://download.geofabrik.de/europe/poland/mazowieckie-latest.osm.pbf"
 WARSAW_LAT, WARSAW_LON = 52.23, 21.01
-WEATHER_FIELDS = "precipitation,snowfall,temperature_2m,wind_speed_10m"
+WEATHER_FIELDS = "precipitation,snowfall,snow_depth,temperature_2m,wind_speed_10m"
+WEATHER_ARCHIVE_PAST_DAYS = 2  # feed rolling rain/snow lookbacks on day 1, matching forecast past_days
+WEATHER_ARCHIVE_EXTRA_DAYS = 1  # cover post-midnight night trips on the window's last service date
 DEFAULT_PLANNER_COMMAND = "/opt/airflow/planner-venv/bin/ztm-planner"
 # Weekly stop tables bill ~5 GB each on 10 weeks; training segments ~6 GB; recent conditions ~0.5 GB.
 MAX_BYTES_BILLED = 20 * 1024**3
@@ -161,11 +164,15 @@ def download_footpaths(bucket: storage.Bucket, path: Path) -> Path | None:
     return path
 
 
-def weather_archive_url(start: date, end: date) -> str:
-    """Observed weather for training."""
+def weather_archive_url(start: date, end: date, *, max_end: date | None = None) -> str:
+    """Observed weather for training, padded for day-1 lookbacks and post-midnight night trips on ``end``."""
+    fetch_start = start - timedelta(days=WEATHER_ARCHIVE_PAST_DAYS)
+    # Open-Meteo rejects archive end_date past today (UTC), so clamp the +1 day pad when end is already today.
+    limit = datetime.now(UTC).date() if max_end is None else max_end
+    fetch_end = max(end, min(end + timedelta(days=WEATHER_ARCHIVE_EXTRA_DAYS), limit))
     return (
         f"https://archive-api.open-meteo.com/v1/archive?latitude={WARSAW_LAT}&longitude={WARSAW_LON}"
-        f"&start_date={start}&end_date={end}&hourly={WEATHER_FIELDS}&timezone=Europe%2FWarsaw"
+        f"&start_date={fetch_start}&end_date={fetch_end}&hourly={WEATHER_FIELDS}&timezone=Europe%2FWarsaw"
     )
 
 

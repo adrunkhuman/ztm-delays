@@ -60,3 +60,31 @@ def test_matrix_keeps_missing_features_as_nan(unseen_only: bool) -> None:
         assert unseen[model.FEATURES.index("recent_n_seg")] == 0
         con.execute("create table empty_rows as select * from model_rows limit 0")
         assert model.matrix(con, "empty_rows").shape == (0, len(model.FEATURES))
+
+
+def test_legacy_bundle_without_snow_depth_remains_scorable() -> None:
+    import lightgbm as lgb
+
+    rng = np.random.default_rng(0)
+    x_legacy = rng.normal(size=(300, len(model.LEGACY_FEATURES))).astype(np.float32)
+    x_legacy[:, model.LEGACY_FEATURES.index("line_id")] = 0
+    y = rng.normal(size=300)
+    params = {"objective": "regression", "num_leaves": 7, "min_data_in_leaf": 10, "verbose": -1, "seed": 1}
+    legacy_booster = lgb.train(
+        params,
+        lgb.Dataset(x_legacy, y, categorical_feature=[model.LEGACY_FEATURES.index("line_id")]),
+        num_boost_round=2,
+    )
+    assert model.bundle_features(legacy_booster, {}) == model.LEGACY_FEATURES
+
+    with duckdb.connect() as con:
+        cols = ", ".join(f"0.0::double as {name}" for name in model.FEATURES)
+        con.execute(f"create table rows as select 1::bigint as row_id, {cols}")
+        pred = model.predict(legacy_booster, con, "rows", threads=1, features=model.bundle_features(legacy_booster, {}))
+        assert pred.shape == (1,)
+        assert np.isfinite(pred[0])
+
+    with pytest.raises(ValueError, match="unsupported features"):
+        model.bundle_features(legacy_booster, {"features": [*model.LEGACY_FEATURES[:-1], "nonexistent"]})
+    with pytest.raises(ValueError, match="declares"):
+        model.bundle_features(legacy_booster, {"features": list(model.FEATURES)})
