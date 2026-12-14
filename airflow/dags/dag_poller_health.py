@@ -122,10 +122,13 @@ RAW_FIELDS = {
 
 def config_from_env() -> Config:
     """Read bounded controls at task runtime, not during DAG parsing."""
+    bad_window = os.getenv("POLLER_HEALTH_BAD_WINDOW_MINUTES")
     return Config(
         duration_minutes=int(os.getenv("POLLER_HEALTH_DURATION_MINUTES", "15")),
         coverage_fraction=float(os.getenv("POLLER_HEALTH_COVERAGE_FRACTION", "0.8")),
         threshold=float(os.getenv("POLLER_HEALTH_THRESHOLD", "0.5")),
+        fleet_threshold=float(os.getenv("POLLER_HEALTH_FLEET_THRESHOLD", "0.75")),
+        bad_window_minutes=int(bad_window) if bad_window is not None else None,
         lookback_days=int(os.getenv("POLLER_HEALTH_LOOKBACK_DAYS", "28")),
         minimum_fleet=int(os.getenv("POLLER_HEALTH_MINIMUM_FLEET", "20")),
     )

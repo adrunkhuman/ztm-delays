@@ -74,21 +74,36 @@ PUBLIC_MODE_FIELDS = ("status", "reasons", "intervals", "monitored_minutes", "ba
 
 @dataclass(frozen=True)
 class Config:
-    """Detection controls; ``threshold`` bounds both poll success and fleet share."""
+    """Detection controls: ``threshold`` bounds poll success; ``fleet_threshold`` bounds fleet share."""
 
     duration_minutes: int = 15
     coverage_fraction: float = 0.8
     threshold: float = 0.5
+    fleet_threshold: float = 0.75
+    bad_window_minutes: int | None = None
     minimum_samples: int = 3
     lookback_days: int = 28
     minimum_fleet: int = 20
+
+    @property
+    def effective_bad_window_minutes(self) -> int:
+        """Rolling window length in which ``duration_minutes`` bad minutes trigger degradation."""
+        if self.bad_window_minutes is not None:
+            return self.bad_window_minutes
+        return min(MINUTES_PER_HOUR, self.duration_minutes * 2)
 
     def __post_init__(self) -> None:
         """Reject unsafe or unbounded configuration."""
         if not 1 <= self.duration_minutes <= MINUTES_PER_HOUR:
             raise ValueError("duration_minutes must be 1..60")
-        if not MINIMUM_COVERAGE <= self.coverage_fraction <= 1 or not 0 < self.threshold < 1:
-            raise ValueError("coverage must be >=0.8 and threshold must be between 0 and 1")
+        if (
+            not MINIMUM_COVERAGE <= self.coverage_fraction <= 1
+            or not 0 < self.threshold < 1
+            or not 0 < self.fleet_threshold < 1
+        ):
+            raise ValueError("coverage must be >=0.8 and thresholds must be between 0 and 1")
+        if not self.duration_minutes <= self.effective_bad_window_minutes <= MINUTES_PER_HOUR:
+            raise ValueError("bad_window_minutes must be between duration_minutes and 60")
         if (
             not MINIMUM_SAMPLES <= self.minimum_samples <= MAXIMUM_SAMPLES
             or not MINIMUM_LOOKBACK_DAYS <= self.lookback_days <= MAXIMUM_LOOKBACK_DAYS
@@ -360,7 +375,7 @@ def baseline(
             high.append(None)
             continue
         typical = median(values)
-        kept = [value for value in values if value >= config.threshold * typical] or values
+        kept = [value for value in values if value >= config.fleet_threshold * typical] or values
         usual.append(round(median(kept) * scale, 1))
         low.append(round(min(kept) * scale, 1))
         high.append(round(max(kept) * scale, 1))
@@ -392,7 +407,7 @@ def bad_reason(item: dict[str, int], expected: float | None, config: Config) -> 
     fleet = fresh_fleet(item)
     if not fleet:
         return "no_accepted"
-    if fleet < config.threshold * expected:
+    if fleet < config.fleet_threshold * expected:
         return "low_fleet"
     return None
 
@@ -412,31 +427,44 @@ def event(mode: str, active: dict[str, str], transition: str, at: str) -> dict[s
     }
 
 
-def preceding_bad_tail(
+def preceding_bad_state(
     hour: datetime,
     mode: str,
     source: dict[str, Any] | None,
     prior: dict[str, Any],
     config: Config,
-) -> list[dict[str, str]]:
-    """Recheck the preceding hour's trailing evidence using its own fleet baseline."""
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Recheck the preceding hour's trailing bad streak and rolling window using its own baseline."""
     if source is None:
-        return []
+        return [], []
     expected = prior.get("baseline", empty_baseline())["vehicles"]
     minutes = {item["minute"]: item for item in source["vehicle_types"][mode]["minutes"]}
-    tail = []
+    window_size = config.effective_bad_window_minutes
+    window_start = hour - timedelta(minutes=window_size)
+    closed_ends = [
+        timestamp(interval["end_at"])
+        for interval in prior.get("intervals", [])
+        if interval["end_at"] != iso(hour)
+    ]
+    if closed_ends:
+        window_start = max(window_start, *closed_ends)
+    tail: list[dict[str, str]] = []
+    window: list[dict[str, str]] = []
     for minute in range(MINUTES_PER_HOUR):
         item = minutes.get(minute)
-        reason = (
-            bad_reason(item, expected[minute], config)
-            if monitored(item, source["poll_interval_seconds"], config)
-            else None
-        )
+        at = hour - timedelta(hours=1) + timedelta(minutes=minute)
+        if not monitored(item, source["poll_interval_seconds"], config):
+            tail, window = [], []
+            continue
+        reason = bad_reason(item, expected[minute], config)
         if reason:
-            tail.append({"at": iso(hour - timedelta(hours=1) + timedelta(minutes=minute)), "reason": reason})
+            entry = {"at": iso(at), "reason": reason}
+            tail.append(entry)
+            if at >= window_start:
+                window.append(entry)
         else:
             tail = []
-    return tail[-config.duration_minutes :]
+    return tail[-config.duration_minutes :], window
 
 
 def mode_status(  # noqa: PLR0911, PLR0913 - one ordered decision table
@@ -591,7 +619,8 @@ def evaluate_mode(  # noqa: C901, PLR0912, PLR0913, PLR0915 - keep the minute st
     active = dict(prior["state"]["active"]) if prior.get("state", {}).get("active") else None
     reset_at = prior.get("state", {}).get("baseline_reset_at")
     previous_summary = summary_after_reset(previous_summary, reset_at)
-    bad_tail = preceding_bad_tail(hour, mode, previous_summary, prior, config)
+    bad_tail, bad_window = preceding_bad_state(hour, mode, previous_summary, prior, config)
+    window_size = config.effective_bad_window_minutes
     good_tail = list(prior.get("state", {}).get("good_tail", [])) if previous_summary else []
     minutes = summary["vehicle_types"][mode]["minutes"] if summary else None
     by_minute = {item["minute"]: item for item in minutes or []}
@@ -607,23 +636,28 @@ def evaluate_mode(  # noqa: C901, PLR0912, PLR0913, PLR0915 - keep the minute st
     for minute in range(MINUTES_PER_HOUR):
         at = hour + timedelta(minutes=minute)
         if collection is None or at + timedelta(minutes=1) <= collection:
-            bad_tail, good_tail = [], []
+            bad_tail, bad_window, good_tail = [], [], []
             continue
         item = by_minute.get(minute)
         if not summary or not monitored(item, summary["poll_interval_seconds"], config):
             gaps = True
-            bad_tail, good_tail = [], []
+            bad_tail, bad_window, good_tail = [], [], []
             continue
         monitored_minutes += 1
+        cutoff = iso(at - timedelta(minutes=window_size - 1))
+        bad_window = [entry for entry in bad_window if entry["at"] >= cutoff]
         reason = bad_reason(item, expected["vehicles"][minute], config)
         if reason:
             has_bad_minutes = True
             good_tail = []
-            bad_tail.append({"at": iso(at), "reason": reason})
+            entry = {"at": iso(at), "reason": reason}
+            bad_tail.append(entry)
             bad_tail = bad_tail[-config.duration_minutes :]
-            if not active and len(bad_tail) >= config.duration_minutes:
-                active = {"start_at": bad_tail[0]["at"], "reason": bad_tail[0]["reason"]}
+            bad_window.append(entry)
+            if not active and len(bad_window) >= config.duration_minutes:
+                active = {"start_at": bad_window[0]["at"], "reason": bad_window[0]["reason"]}
                 events.append(event(mode, active, "degraded", iso(at + timedelta(minutes=1))))
+                bad_window = []
             if active:
                 reasons.add(reason)
         else:
@@ -637,6 +671,7 @@ def evaluate_mode(  # noqa: C901, PLR0912, PLR0913, PLR0915 - keep the minute st
                 intervals.append({**active, "end_at": good_tail[0]})
                 events.append(event(mode, active, "recovered", good_tail[0]))
                 active = None
+                bad_window = []
     if active:
         intervals.append({**active, "end_at": iso(end)})
         reasons.add(active["reason"])

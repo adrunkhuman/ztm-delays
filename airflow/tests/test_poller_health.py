@@ -342,3 +342,74 @@ def test_json_payload_bounded_and_recent_intervals_bounded() -> None:
         for i in range(80)
     ]
     assert len(health.evaluate(HOUR, summary(), [], previous_report=previous)["recent_intervals"]) == 48
+
+
+def test_partial_fleet_loss_below_75_percent_degrades_while_80_percent_stays_healthy() -> None:
+    history = [summary(HOUR - timedelta(days=7 * week), vehicles=100) for week in (1, 2, 3)]
+    healthy_report = health.evaluate(HOUR, summary(vehicles=80), history)
+    degraded_report = health.evaluate(HOUR, summary(vehicles=65), history)
+
+    assert row(healthy_report)["status"] == "healthy"
+    assert row(degraded_report)["status"] == "degraded"
+    assert row(degraded_report)["reasons"] == ["low_fleet"]
+
+
+def test_flapping_fleet_loss_triggers_within_rolling_window() -> None:
+    history = [summary(HOUR - timedelta(days=7 * week), vehicles=100) for week in (1, 2, 3)]
+    # 8 bad minutes, 4 healthy minutes, then 7 bad minutes = 15 bad minutes in 19 minutes (< 30 min window).
+    flapping = set_fleet(
+        summary(vehicles=100),
+        lambda minute: 60 if (0 <= minute < 8 or 12 <= minute < 19) else 100,
+        modes=("bus",),
+    )
+
+    report = health.evaluate(HOUR, flapping, history)
+
+    assert row(report, "bus")["reasons"] == ["low_fleet"]
+    assert row(report, "bus")["intervals"] == [
+        {
+            "start_at": health.iso(HOUR),
+            "end_at": health.iso(HOUR + timedelta(minutes=19)),
+            "reason": "low_fleet",
+        }
+    ]
+    assert [entry["transition"] for entry in report["events"]] == ["degraded", "recovered"]
+    health.validate_report(report, HOUR)
+
+
+def test_flapping_fleet_loss_carries_across_hour_boundary() -> None:
+    prev_hour = HOUR - timedelta(hours=1)
+    prev_history = [summary(prev_hour - timedelta(days=7 * week), vehicles=100) for week in (1, 2, 3)]
+    curr_history = [summary(HOUR - timedelta(days=7 * week), vehicles=100) for week in (1, 2, 3)]
+    # 8 bad minutes at the end of prev_hour (min 50..57), 2 healthy (58..59), then 7 bad at start of HOUR (0..6).
+    prev_source = set_fleet(
+        summary(prev_hour, vehicles=100),
+        lambda minute: 60 if 50 <= minute < 58 else 100,
+        modes=("bus",),
+    )
+    curr_source = set_fleet(
+        summary(HOUR, vehicles=100),
+        lambda minute: 60 if minute < 7 else 100,
+        modes=("bus",),
+    )
+
+    prev_report = health.evaluate(prev_hour, prev_source, prev_history)
+    curr_report = health.evaluate(
+        HOUR,
+        curr_source,
+        curr_history,
+        previous_summary=prev_source,
+        previous_report=prev_report,
+    )
+
+    assert row(prev_report, "bus")["status"] == "healthy"
+    assert row(curr_report, "bus")["reasons"] == ["low_fleet"]
+    assert row(curr_report, "bus")["intervals"] == [
+        {
+            "start_at": health.iso(prev_hour + timedelta(minutes=50)),
+            "end_at": health.iso(HOUR + timedelta(minutes=7)),
+            "reason": "low_fleet",
+        }
+    ]
+    assert [entry["transition"] for entry in curr_report["events"]] == ["degraded", "recovered"]
+    health.validate_report(curr_report, HOUR)

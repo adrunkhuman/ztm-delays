@@ -75,7 +75,7 @@ def _metrics(**changes: object) -> dict[str, Any]:
         ("large_ping_gap", {"max_ping_gap_seconds": 901}, "partial", "regular", {"large_ping_gap"}),
         (
             "impossible_speed",
-            {"max_speed_mps": 50.1, "impossible_speed_event_count": 2, "impossible_speed_segment_count": 2},
+            {"max_speed_mps": 50.1, "impossible_speed_event_count": 6, "impossible_speed_segment_count": 6},
             "broken",
             "matching_failure",
             {"impossible_speed_jump"},
@@ -170,19 +170,65 @@ def test_speed_outlier_tolerance_keeps_flag_without_failing_assignment() -> None
     assert "bad_assignment_evidence" not in result["service_observation_flags"]
 
 
-def test_speed_outlier_tolerance_does_not_hide_repeated_events() -> None:
+def test_speed_outlier_tolerance_allows_moderate_spikes_with_clean_alignment() -> None:
     result = classify_trip(
-        _metrics(max_speed_mps=80.0, impossible_speed_event_count=2, impossible_speed_segment_count=2)
+        _metrics(max_speed_mps=80.0, impossible_speed_event_count=5, impossible_speed_segment_count=10)
+    )
+
+    assert result["trip_quality"] == "complete"
+    assert result["service_observation_class"] == "regular"
+    assert result["has_impossible_speed_jump"]
+    assert "impossible_speed_jump" in result["quality_flags"]
+    assert "bad_assignment_evidence" not in result["service_observation_flags"]
+
+
+def test_speed_outlier_tolerance_fails_pervasive_events_even_with_clean_alignment() -> None:
+    result = classify_trip(
+        _metrics(max_speed_mps=80.0, impossible_speed_event_count=6, impossible_speed_segment_count=6)
     )
 
     assert result["trip_quality"] == "broken"
     assert result["service_observation_class"] == "matching_failure"
 
 
-def test_speed_outlier_tolerance_does_not_hide_long_bursts() -> None:
+def test_speed_outlier_tolerance_fails_long_bursts_even_with_clean_alignment() -> None:
     result = classify_trip(
-        _metrics(max_speed_mps=80.0, impossible_speed_event_count=1, impossible_speed_segment_count=4)
+        _metrics(max_speed_mps=80.0, impossible_speed_event_count=1, impossible_speed_segment_count=11)
     )
 
     assert result["trip_quality"] == "broken"
     assert result["service_observation_class"] == "matching_failure"
+
+
+def test_speed_outlier_tolerance_stays_strict_without_clean_alignment() -> None:
+    repeated = classify_trip(
+        _metrics(
+            passenger_stops_detected=3,
+            max_speed_mps=80.0,
+            impossible_speed_event_count=2,
+            impossible_speed_segment_count=2,
+        )
+    )
+    burst = classify_trip(
+        _metrics(
+            passenger_stops_detected=3,
+            max_speed_mps=80.0,
+            impossible_speed_event_count=1,
+            impossible_speed_segment_count=4,
+        )
+    )
+
+    assert repeated["trip_quality"] == "broken"
+    assert repeated["service_observation_class"] == "matching_failure"
+    assert burst["trip_quality"] == "broken"
+    assert burst["service_observation_class"] == "matching_failure"
+
+
+def test_speed_flag_is_clear_when_only_short_distance_segments_exceed_speed() -> None:
+    result = classify_trip(
+        _metrics(max_speed_mps=95.0, impossible_speed_event_count=0, impossible_speed_segment_count=0)
+    )
+
+    assert result["trip_quality"] == "complete"
+    assert not result["has_impossible_speed_jump"]
+    assert "impossible_speed_jump" not in result["quality_flags"]

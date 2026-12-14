@@ -62,12 +62,12 @@ def test_baseline_is_per_minute_so_ramps_judge_each_minute_against_its_own_usual
     assert expected["vehicles"] == [ramp(minute) for minute in range(60)]
     assert expected["low"] == expected["high"] == expected["vehicles"]
     assert row(health.evaluate(HOUR, set_fleet(summary(), ramp), history))["status"] == "healthy"
-    # A flat 40 is fine early in the ramp, but below half the usual fleet after minute 30.
+    # A flat 40 is fine early in the ramp, but below 75% of the usual fleet (54) starting at minute 17.
     report = health.evaluate(HOUR, set_fleet(summary(), lambda _minute: 40), history)
     assert row(report)["status"] == "degraded"
     assert row(report)["intervals"] == [
         {
-            "start_at": health.iso(HOUR + timedelta(minutes=31)),
+            "start_at": health.iso(HOUR + timedelta(minutes=17)),
             "end_at": health.iso(HOUR + timedelta(hours=1)),
             "reason": "low_fleet",
         }
@@ -95,7 +95,7 @@ def test_baseline_drops_outage_weeks_per_minute_and_rounds() -> None:
     assert health.baseline(mostly_low, "bus", health.Config())["vehicles"][0] == 10
 
 
-@pytest.mark.parametrize(("fleet", "reason"), [(0, "no_accepted"), (49, "low_fleet"), (50, None), (100, None)])
+@pytest.mark.parametrize(("fleet", "reason"), [(0, "no_accepted"), (74, "low_fleet"), (75, None), (100, None)])
 def test_no_accepted_and_low_fleet_boundaries(fleet: int, reason: str | None) -> None:
     item = summary()["vehicle_types"]["bus"]["minutes"][0]
     item["accepted_vehicle_count_sum"] = fleet * item["successes"]
