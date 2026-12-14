@@ -16,7 +16,7 @@ def test_low_fleet_requires_baseline_and_honors_threshold() -> None:
     report = health.evaluate(HOUR, source, samples())
     assert row(report)["reasons"] == ["low_fleet"]
     assert row(report)["status"] == "degraded"
-    assert row(health.evaluate(HOUR, source, samples(), config=health.Config(threshold=0.3)))["status"] == "healthy"
+    assert row(health.evaluate(HOUR, source, samples(), config=health.Config(fleet_threshold=0.3)))["status"] == "healthy"
 
 
 def test_line_count_is_not_a_signal() -> None:
