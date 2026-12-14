@@ -22,6 +22,7 @@ PRE_OWNERSHIP_SEGMENT_SECONDS = 120
 TERMINAL_DWELL_SECONDS = 10 * 60
 TERMINAL_CLOSE_METERS = 50.0
 AMBIGUITY_COST = 0.25
+AMBIGUITY_TIME_TOLERANCE_SECONDS = 60
 MAX_CONSECUTIVE_DELAY_CHANGE_SECONDS = 15 * 60
 
 
@@ -478,6 +479,51 @@ def _delay_coherent_selection(
     return tuple(candidate if index in retained_indexes else None for index, candidate in enumerate(selected))
 
 
+def _stop_visit_ids(candidates: list[list[CrossingCandidate]]) -> list[dict[int, int]]:
+    """Group contiguous in-radius segments for each stop into one physical visit.
+
+    Dense 10 s GPS produces multiple consecutive segments during a single stop pass
+    or terminus dwell; choosing among them is within-pass timing jitter, not an
+    ambiguous second visit.
+    """
+    visit_maps: list[dict[int, int]] = []
+    for alternatives in candidates:
+        ordered = sorted(alternatives, key=lambda item: item.segment_index)
+        visits: dict[int, int] = {}
+        visit = 0
+        previous: CrossingCandidate | None = None
+        for candidate in ordered:
+            if previous is not None and (
+                candidate.segment_index > previous.segment_index + 1
+                or previous.end_distance_m > previous.radius_m
+                or candidate.start_distance_m > candidate.radius_m
+            ):
+                visit += 1
+            visits[candidate.segment_index] = visit
+            previous = candidate
+        visit_maps.append(visits)
+    return visit_maps
+
+
+def _selections_materially_differ(
+    first: tuple[CrossingCandidate | None, ...],
+    second: tuple[CrossingCandidate | None, ...],
+    visit_ids: list[dict[int, int]],
+) -> bool:
+    """Return True only when two paths disagree on stop coverage or distinct stop visits."""
+    for left, right, visits in zip(first, second, visit_ids, strict=True):
+        if (left is None) != (right is None):
+            return True
+        if left is None or right is None:
+            continue
+        if (
+            visits.get(left.segment_index) != visits.get(right.segment_index)
+            and abs((left.actual_time - right.actual_time).total_seconds()) > AMBIGUITY_TIME_TOLERANCE_SECONDS
+        ):
+            return True
+    return False
+
+
 def _align(
     stops: list[dict[str, Any]], candidates: list[list[CrossingCandidate]]
 ) -> tuple[tuple[CrossingCandidate | None, ...], bool]:
@@ -544,10 +590,11 @@ def _align(
     states.sort(key=_state_key)
     best = states[0]
     selected = _delay_coherent_selection(_selected(best))
+    visit_ids = _stop_visit_ids(candidates)
     ambiguous = any(
         state.selected_count == best.selected_count
         and state.cost - best.cost <= AMBIGUITY_COST
-        and _delay_coherent_selection(_selected(state)) != selected
+        and _selections_materially_differ(selected, _delay_coherent_selection(_selected(state)), visit_ids)
         for state in states[1:]
     )
     return selected, ambiguous

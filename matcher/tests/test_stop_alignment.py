@@ -21,6 +21,8 @@ from ztm_matcher.stop_alignment import (
     _missing_cost,
     _scheduled_time,
     _segment_distance_m,
+    _selections_materially_differ,
+    _stop_visit_ids,
     align_stop_crossings,
     crossing_candidates,
 )
@@ -172,8 +174,11 @@ def _exhaustive_align(
         states = list(retained.values())
     states.sort(key=lambda state: (-state[0], state[1], _signature(state[2])))
     best_count, best_cost, best = states[0]
+    visit_ids = _stop_visit_ids(candidates)
     ambiguous = any(
-        selected_count == best_count and cost - best_cost <= AMBIGUITY_COST and selected != best
+        selected_count == best_count
+        and cost - best_cost <= AMBIGUITY_COST
+        and _selections_materially_differ(best, selected, visit_ids)
         for selected_count, cost, selected in states[1:]
     )
     return best, ambiguous
@@ -200,8 +205,11 @@ def _unpruned_align(
         states = next_states
     states.sort(key=lambda state: (-state[0], state[1], _signature(state[2])))
     best_count, best_cost, best = states[0]
+    visit_ids = _stop_visit_ids(candidates)
     ambiguous = any(
-        selected_count == best_count and cost - best_cost <= AMBIGUITY_COST and selected != best
+        selected_count == best_count
+        and cost - best_cost <= AMBIGUITY_COST
+        and _selections_materially_differ(best, selected, visit_ids)
         for selected_count, cost, selected in states[1:]
     )
     return best, ambiguous
@@ -640,3 +648,59 @@ def test_terminal_stops_without_close_dwell_ping_keep_ownership_bounded_crossing
         and candidate.segment_end["gps_time"] <= BASE + timedelta(seconds=480)
         for candidate in candidates[1]
     )
+
+
+def test_dense_10s_dwell_and_slow_approach_are_not_ambiguous() -> None:
+    stops = _with_schedule([_stop(1, 0.0), _stop(2, 0.006), _stop(3, 0.012)])
+    # 10 s pings with a 2-minute dwell at stop 1 and a slow 60 s approach into the 250 m radius of stop 3.
+    pings = [
+        *(_ping(seconds, 0.0) for seconds in range(0, 121, 10)),
+        _ping(130, 0.002),
+        _ping(140, 0.004),
+        _ping(150, 0.006),
+        _ping(160, 0.006),
+        _ping(170, 0.006),
+        _ping(180, 0.008),
+        _ping(190, 0.010),
+        *(_ping(seconds, 0.0115 + 0.0001 * idx) for idx, seconds in enumerate(range(200, 261, 10))),
+    ]
+    execution = _execution(
+        service_date=date(2026, 1, 14),
+        ownership_interval_start_time=BASE + timedelta(seconds=120),
+        source_ping_start_time=BASE,
+        ownership_interval_end_time=BASE + timedelta(seconds=260),
+        source_ping_end_time=BASE + timedelta(seconds=260),
+    )
+
+    result = align_stop_crossings(execution, stops, pings)
+
+    assert not result.ambiguous
+    assert [row["stop_sequence"] for row in result.passenger_arrivals] == [1, 2, 3]
+    assert all(row["alignment_confidence"] == "high" for row in result.passenger_arrivals)
+
+
+def test_brief_boundary_jitter_within_60s_is_not_ambiguous() -> None:
+    execution = _execution(service_date=date(2026, 1, 14))
+    stop = _stop(1, 0.0)
+    stop["arrival_time_seconds"] = 25 * 3600
+    # Vehicle briefly jitters just outside 250 m (~280 m at lon=0.004) and returns 20 s later.
+    pings = [_ping(0, 0.0), _ping(10, 0.004), _ping(20, 0.0)]
+
+    result = align_stop_crossings(execution, [stop], pings)
+
+    assert not result.ambiguous
+    assert len(result.operational_crossings) == 1
+    assert result.operational_crossings[0]["alignment_confidence"] == "high"
+
+
+def test_distinct_revisit_over_60s_apart_remains_ambiguous() -> None:
+    execution = _execution(service_date=date(2026, 1, 14))
+    stop = _stop(1, 0.0)
+    stop["arrival_time_seconds"] = 25 * 3600 + 60
+    # Vehicle passes at t=0, leaves well beyond radius, and returns 120 s later (symmetric cost).
+    pings = [_ping(0, 0.0), _ping(30, 0.01), _ping(90, 0.01), _ping(120, 0.0)]
+
+    result = align_stop_crossings(execution, [stop], pings)
+
+    assert result.ambiguous
+    assert result.operational_crossings[0]["alignment_confidence"] == "medium"
