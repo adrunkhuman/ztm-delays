@@ -39,6 +39,8 @@ DEFAULT_PUBLIC_STATUS_GCS_PATH = "health/poller/public/live.json"
 DEFAULT_LIVE_VEHICLES_GCS_PATH = "health/poller/public/vehicles.json.gz"
 LIVE_VEHICLE_COLUMNS = ("mode", "line", "brigade", "vehicle", "lat", "lon", "time")
 SPOOL_FILE_NAME = "buffers.json"
+# Polls accepted since buffers.json was written, one JSON line each.
+SPOOL_JOURNAL_NAME = "buffers.journal.jsonl"
 
 SCHEMA = pa.schema(
     [
@@ -412,7 +414,7 @@ def _poll_vehicle_types(
             health.record(result)
         accepted_rows += result.accepted_rows
         if result.accepted_rows and not config.no_upload:
-            _save_spool(config, buffers)
+            _append_spool(config, vehicle_type.name, result.rows)
     return accepted_rows
 
 
@@ -441,8 +443,11 @@ def _handle_uploads(runtime: RuntimeState, loop_started: float) -> None:
     now = datetime.now(WARSAW_TZ)
     if loop_started - runtime.last_partial_flush >= config.partial_flush_interval_seconds:
         flush_before = now - timedelta(seconds=config.flush_lag_seconds)
+        rows_before = _buffered_rows(runtime.buffers)
         flush_succeeded = _flush_vehicle_buffers(bucket, config, runtime.buffers, flush_before=flush_before)
-        _save_spool(config, runtime.buffers)
+        # A failed flush is retried every poll; rewriting an unchanged spool each time would be wasted writes.
+        if _buffered_rows(runtime.buffers) != rows_before:
+            _save_spool(config, runtime.buffers)
         if flush_succeeded:
             runtime.last_partial_flush = loop_started
     if loop_started - runtime.last_heartbeat >= config.heartbeat_interval_seconds:
@@ -543,8 +548,20 @@ def _empty_buffers(config: Config) -> dict[str, dict[datetime, list[GpsRow]]]:
     return {vehicle_type.name: defaultdict(list) for vehicle_type in config.vehicle_types}
 
 
+def _buffered_rows(buffers: dict[str, dict[datetime, list[GpsRow]]]) -> int:
+    return sum(len(rows) for vehicle_buffers in buffers.values() for rows in vehicle_buffers.values())
+
+
 def _spool_path(config: Config) -> Path:
     return config.spool_dir / SPOOL_FILE_NAME
+
+
+def _journal_path(config: Config) -> Path:
+    return config.spool_dir / SPOOL_JOURNAL_NAME
+
+
+def _spool_bytes(config: Config) -> int:
+    return sum(path.stat().st_size for path in (_spool_path(config), _journal_path(config)) if path.exists())
 
 
 def _prepare_spool(config: Config) -> None:
@@ -595,12 +612,23 @@ def _restore_spool_buffers(
 
 def _load_spool(config: Config) -> dict[str, dict[datetime, list[GpsRow]]]:
     buffers = _empty_buffers(config)
-    spool_path = _spool_path(config)
-    if not spool_path.exists():
-        return buffers
-    if spool_path.stat().st_size > config.spool_max_bytes:
+    spool_path, journal_path = _spool_path(config), _journal_path(config)
+    if _spool_bytes(config) > config.spool_max_bytes:
         raise RuntimeError(f"poller spool exceeds POLLER_SPOOL_MAX_BYTES path={spool_path}")
 
+    restored_rows = 0
+    if spool_path.exists():
+        restored_rows += _load_snapshot(config, buffers, spool_path)
+    if journal_path.exists():
+        restored_rows += _load_journal(config, buffers, journal_path)
+        # Start from an empty journal: appending after a torn last line would corrupt the next one.
+        _save_spool(config, buffers)
+    if restored_rows:
+        LOGGER.info("loaded poller spool path=%s rows=%d", spool_path, restored_rows)
+    return buffers
+
+
+def _load_snapshot(config: Config, buffers: dict[str, dict[datetime, list[GpsRow]]], spool_path: Path) -> int:
     try:
         payload = json.loads(spool_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -609,19 +637,56 @@ def _load_spool(config: Config) -> dict[str, dict[datetime, list[GpsRow]]]:
         raise RuntimeError("poller spool has unsupported format")
     try:
         vehicle_payload = _spool_vehicle_payload(cast("dict[str, object]", payload))
-        restored_rows = _restore_spool_buffers(config, buffers, vehicle_payload)
+        return _restore_spool_buffers(config, buffers, vehicle_payload)
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("poller spool has invalid contents") from exc
-    LOGGER.info("loaded poller spool path=%s rows=%d", spool_path, restored_rows)
-    return buffers
+
+
+def _load_journal(config: Config, buffers: dict[str, dict[datetime, list[GpsRow]]], journal_path: Path) -> int:
+    vehicle_names = {vehicle_type.name for vehicle_type in config.vehicle_types}
+    restored_rows = 0
+    try:
+        *lines, torn_line = journal_path.read_bytes().split(b"\n")
+        for line in lines:
+            entry = json.loads(line)
+            rows = _spool_rows(entry["rows"])
+            if entry["vehicle_type"] not in vehicle_names:
+                continue
+            for row in rows:
+                buffers[entry["vehicle_type"]][_hour_key(row["Time"])].append(row)
+            restored_rows += len(rows)
+    except OSError as exc:
+        raise RuntimeError(f"poller spool is unreadable path={journal_path}") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"poller spool has invalid contents path={journal_path}") from exc
+    if torn_line:
+        # Every append ends with a newline, so this poll's write was cut short by a crash.
+        LOGGER.warning("dropped incomplete last poll from spool path=%s bytes=%d", journal_path, len(torn_line))
+    return restored_rows
+
+
+def _append_spool(config: Config, vehicle_type_name: str, rows: tuple[GpsRow, ...]) -> None:
+    """Persist one poll's accepted rows without rewriting what is already spooled."""
+    entry = {"vehicle_type": vehicle_type_name, "rows": [_gps_row_to_spool(row) for row in rows]}
+    data = json.dumps(entry, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    if _spool_bytes(config) + len(data) > config.spool_max_bytes:
+        raise RuntimeError("poller spool exceeds POLLER_SPOOL_MAX_BYTES")
+
+    config.spool_dir.mkdir(parents=True, exist_ok=True)
+    journal_path = _journal_path(config)
+    with journal_path.open("ab") as stream:
+        stream.write(data)
+    LOGGER.info("appended poller spool path=%s rows=%d bytes=%d", journal_path, len(rows), len(data))
 
 
 def _save_spool(config: Config, buffers: dict[str, dict[datetime, list[GpsRow]]]) -> None:
-    spool_path = _spool_path(config)
-    buffered_rows = sum(len(rows) for vehicle_buffers in buffers.values() for rows in vehicle_buffers.values())
+    """Replace the spool with exactly the buffered rows and drop the journal they include."""
+    spool_path, journal_path = _spool_path(config), _journal_path(config)
+    buffered_rows = _buffered_rows(buffers)
     if buffered_rows == 0:
-        if spool_path.exists():
-            spool_path.unlink()
+        if spool_path.exists() or journal_path.exists():
+            spool_path.unlink(missing_ok=True)
+            journal_path.unlink(missing_ok=True)
             LOGGER.info("removed empty poller spool path=%s", spool_path)
         return
 
@@ -644,6 +709,9 @@ def _save_spool(config: Config, buffers: dict[str, dict[datetime, list[GpsRow]]]
     tmp_path = spool_path.with_suffix(".tmp")
     tmp_path.write_bytes(data)
     tmp_path.replace(spool_path)
+    # A crash before this unlink restores the journal rows twice; downstream deduplicates pings, so that is
+    # harmless, while the opposite order could lose rows.
+    journal_path.unlink(missing_ok=True)
     LOGGER.info("saved poller spool path=%s rows=%d bytes=%d", spool_path, buffered_rows, len(data))
 
 
