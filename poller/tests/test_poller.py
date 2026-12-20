@@ -1055,16 +1055,119 @@ def test_load_spool_rejects_invalid_vehicle_sections(tmp_path: Path, payload: di
         poller._load_spool(_config(spool_dir=tmp_path))
 
 
+def test_restart_restores_legacy_snapshot_and_appended_polls(tmp_path: Path) -> None:
+    config = _config(spool_dir=tmp_path)
+    buffer_hour = datetime(2026, 1, 15, 11, tzinfo=poller.WARSAW_TZ)
+    spooled, bus, tram = (
+        _gps_row(time=datetime(2026, 1, 15, 10, minute, tzinfo=UTC), vehicle_type=vehicle_type)
+        for minute, vehicle_type in ((5, 1), (6, 1), (7, 2))
+    )
+    # Exactly what releases before the journal wrote.
+    legacy = {"version": 1, "vehicle_types": {"bus": {buffer_hour.isoformat(): [poller._gps_row_to_spool(spooled)]}}}
+    (tmp_path / poller.SPOOL_FILE_NAME).write_text(json.dumps(legacy), encoding="utf-8")
+    poller._append_spool(config, "bus", (bus,))
+    poller._append_spool(config, "tram", (tram,))
+
+    restored = poller._load_spool(config)
+
+    assert restored == {"bus": {buffer_hour: [spooled, bus]}, "tram": {buffer_hour: [tram]}}
+    assert poller._load_spool(config) == restored
+
+
+def test_append_spool_does_not_rewrite_spooled_rows(tmp_path: Path) -> None:
+    config = _config(spool_dir=tmp_path)
+    buffers = poller._empty_buffers(config)
+    buffers["bus"][datetime(2026, 1, 15, 11, tzinfo=poller.WARSAW_TZ)].append(_gps_row())
+    poller._save_spool(config, buffers)
+    snapshot = (tmp_path / poller.SPOOL_FILE_NAME).stat()
+
+    poller._append_spool(config, "bus", (_gps_row(),))
+    one_poll = (tmp_path / poller.SPOOL_JOURNAL_NAME).stat().st_size
+    poller._append_spool(config, "bus", (_gps_row(),))
+
+    after = (tmp_path / poller.SPOOL_FILE_NAME).stat()
+    assert (after.st_ino, after.st_mtime_ns) == (snapshot.st_ino, snapshot.st_mtime_ns)
+    assert (tmp_path / poller.SPOOL_JOURNAL_NAME).stat().st_size == 2 * one_poll
+
+
+def test_load_spool_drops_only_a_torn_last_append(tmp_path: Path) -> None:
+    config = _config(spool_dir=tmp_path)
+    row = _gps_row(time=datetime(2026, 1, 15, 10, 5, tzinfo=UTC))
+    poller._append_spool(config, "bus", (row,))
+    with (tmp_path / poller.SPOOL_JOURNAL_NAME).open("ab") as stream:
+        stream.write(b'{"rows":[{"Brig')
+
+    assert poller._load_spool(config)["bus"] == {poller._hour_key(row["Time"]): [row]}
+
+    poller._append_spool(config, "bus", (row,))
+    assert poller._load_spool(config)["bus"] == {poller._hour_key(row["Time"]): [row, row]}
+
+
+def test_load_spool_rejects_corrupt_journal_line(tmp_path: Path) -> None:
+    (tmp_path / poller.SPOOL_JOURNAL_NAME).write_bytes(b"{broken\n")
+
+    with pytest.raises(RuntimeError, match="spool has invalid contents"):
+        poller._load_spool(_config(spool_dir=tmp_path))
+
+
+def test_spool_cap_counts_snapshot_and_journal(tmp_path: Path) -> None:
+    poller._append_spool(_config(spool_dir=tmp_path), "bus", (_gps_row(),))
+    size = (tmp_path / poller.SPOOL_JOURNAL_NAME).stat().st_size
+    config = _config(spool_dir=tmp_path, spool_max_bytes=2 * size - 1)
+
+    with pytest.raises(RuntimeError, match="POLLER_SPOOL_MAX_BYTES"):
+        poller._append_spool(config, "bus", (_gps_row(),))
+
+
+def test_partial_flush_compacts_the_spool_only_when_rows_were_uploaded(tmp_path: Path) -> None:
+    config = _config(spool_dir=tmp_path)
+    now = datetime.now(UTC)
+    old, recent = _gps_row(time=now - timedelta(minutes=10)), _gps_row(time=now)
+    buffers = poller._empty_buffers(config)
+    for row in (old, recent):
+        buffers["bus"][poller._hour_key(row["Time"])].append(row)
+    poller._append_spool(config, "bus", (old, recent))
+    journal = tmp_path / poller.SPOOL_JOURNAL_NAME
+
+    def flush(bucket: object) -> None:
+        runtime = poller.RuntimeState(
+            session=cast("requests.Session", object()),
+            bucket=cast("storage.Bucket", bucket),
+            config=config,
+            buffers=buffers,
+            poll_states={},
+            stop_requested=lambda: False,
+            last_partial_flush=-config.partial_flush_interval_seconds,
+            last_heartbeat=0.0,
+        )
+        poller._handle_uploads(runtime, 0.0)
+
+    class OfflineBucket(FakeBucket):
+        def blob(self, path: str) -> FakeBlob:
+            raise GoogleAPIError(path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(poller, "_write_live_vehicles", lambda *_args: True)
+        flush(OfflineBucket())
+        assert journal.exists()
+        assert not (tmp_path / poller.SPOOL_FILE_NAME).exists()
+
+        flush(FakeBucket())
+    assert not journal.exists()
+    assert poller._load_spool(config)["bus"] == {poller._hour_key(now): [recent]}
+
+
 def test_save_spool_removes_file_when_buffers_empty(tmp_path: Path) -> None:
     config = _config(spool_dir=tmp_path)
     buffers = poller._empty_buffers(config)
     buffers["bus"][datetime(2026, 1, 15, 11, tzinfo=poller.WARSAW_TZ)].append(_gps_row())
     poller._save_spool(config, buffers)
+    poller._append_spool(config, "bus", (_gps_row(),))
 
     buffers["bus"].clear()
     poller._save_spool(config, buffers)
 
-    assert not (tmp_path / poller.SPOOL_FILE_NAME).exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_save_spool_rejects_snapshots_over_cap(tmp_path: Path) -> None:
