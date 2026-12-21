@@ -6,7 +6,7 @@ import zipfile
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from ztm_matcher.gtfs import Snapshot, StopTime, Trip, load, select
+from ztm_matcher.gtfs import Snapshot, StopTime, Trip, load, select, shape_terminal_revisits
 from ztm_matcher.semantics import _is_technical_trip, duties, stop_semantics
 
 
@@ -169,3 +169,37 @@ def test_only_trips_without_passenger_eligible_stops_are_technical() -> None:
     assert _is_technical_trip(0)
     assert not _is_technical_trip(1)
     assert not _is_technical_trip(25)
+
+
+def test_shape_terminal_revisits_handles_contiguous_interleaved_and_circular_shapes(tmp_path: Path) -> None:
+    zip_path = tmp_path / "shapes.zip"
+    rows = [
+        ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
+        # Contiguous origin-loop shape: leaves 21.000, loops out to 21.008, returns to 21.001, ends at 21.020.
+        ["loop-o", "52.0", "21.000", "1"],
+        ["loop-o", "52.0", "21.008", "2"],
+        ["loop-o", "52.0", "21.001", "3"],
+        ["loop-o", "52.0", "21.020", "4"],
+        # Interleaved destination-loop shape (out of order across another shape).
+        ["loop-d", "52.0", "21.000", "1"],
+        ["other", "52.0", "21.000", "1"],
+        ["loop-d", "52.0", "21.020", "2"],
+        ["loop-d", "52.0", "21.028", "3"],
+        ["loop-d", "52.0", "21.020", "4"],
+    ]
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        buf = io.StringIO()
+        csv.writer(buf).writerows(rows)
+        archive.writestr("shapes.txt", buf.getvalue())
+
+    result = shape_terminal_revisits(
+        zip_path,
+        {
+            "loop-o": {(52.0, 21.0, 52.0, 21.02), (52.0, 21.0, 52.0, 21.0)},
+            "loop-d": {(52.0, 21.0, 52.0, 21.02)},
+        },
+    )
+
+    assert result[("loop-o", 52.0, 21.0, 52.0, 21.02)] == (1, 0)
+    assert result[("loop-o", 52.0, 21.0, 52.0, 21.0)] == (0, 0)
+    assert result[("loop-d", 52.0, 21.0, 52.0, 21.02)] == (0, 1)

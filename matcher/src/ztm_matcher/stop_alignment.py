@@ -509,12 +509,14 @@ def _selections_materially_differ(
     first: tuple[CrossingCandidate | None, ...],
     second: tuple[CrossingCandidate | None, ...],
     visit_ids: list[dict[int, int]],
+    *,
+    resolved_indexes: frozenset[int] = frozenset(),
 ) -> bool:
     """Return True only when two paths disagree on stop coverage or distinct stop visits."""
-    for left, right, visits in zip(first, second, visit_ids, strict=True):
+    for index, (left, right, visits) in enumerate(zip(first, second, visit_ids, strict=True)):
         if (left is None) != (right is None):
             return True
-        if left is None or right is None:
+        if left is None or right is None or index in resolved_indexes:
             continue
         if (
             visits.get(left.segment_index) != visits.get(right.segment_index)
@@ -524,9 +526,9 @@ def _selections_materially_differ(
     return False
 
 
-def _align(
+def _align_states(
     stops: list[dict[str, Any]], candidates: list[list[CrossingCandidate]]
-) -> tuple[tuple[CrossingCandidate | None, ...], bool]:
+) -> tuple[tuple[CrossingCandidate | None, ...], list[_AlignmentState]]:
     states = [_AlignmentState(0, 0.0, None, None, None, 0)]
     for stop, alternatives in zip(stops, candidates, strict=True):
         next_states = [
@@ -588,16 +590,33 @@ def _align(
         # breaks ties between paths that explain the same number of scheduled occurrences.
         states = _prune_states(next_states)
     states.sort(key=_state_key)
+    return _delay_coherent_selection(_selected(states[0])), states
+
+
+def _is_ambiguous(
+    selected: tuple[CrossingCandidate | None, ...],
+    states: list[_AlignmentState],
+    candidates: list[list[CrossingCandidate]],
+    *,
+    resolved_indexes: frozenset[int] = frozenset(),
+) -> bool:
     best = states[0]
-    selected = _delay_coherent_selection(_selected(best))
     visit_ids = _stop_visit_ids(candidates)
-    ambiguous = any(
+    return any(
         state.selected_count == best.selected_count
         and state.cost - best.cost <= AMBIGUITY_COST
-        and _selections_materially_differ(selected, _delay_coherent_selection(_selected(state)), visit_ids)
+        and _selections_materially_differ(
+            selected, _delay_coherent_selection(_selected(state)), visit_ids, resolved_indexes=resolved_indexes
+        )
         for state in states[1:]
     )
-    return selected, ambiguous
+
+
+def _align(
+    stops: list[dict[str, Any]], candidates: list[list[CrossingCandidate]]
+) -> tuple[tuple[CrossingCandidate | None, ...], bool]:
+    selected, states = _align_states(stops, candidates)
+    return selected, _is_ambiguous(selected, states, candidates)
 
 
 def align_stop_crossings(
@@ -613,7 +632,7 @@ def align_stop_crossings(
         return AlignmentResult([], [], 0, False)
     stops = sorted(semantics, key=lambda item: int(item["stop_sequence"]))
     candidates = crossing_candidates(execution, stops, pings)
-    selected, ambiguous = _align(stops, candidates)
+    selected, states = _align_states(stops, candidates)
     # Re-time terminals after the global path so dwell evidence cannot change other stops or path ambiguity.
     # Only passenger order is enforced: technical stops past a terminal are often passed before reaching it.
     dwell = {
@@ -628,6 +647,14 @@ def align_stop_crossings(
             if other is not None and position != index and stops[position].get("is_passenger_stop")
         )
     }
+    # Runner-up paths that differ only at a terminal pinned by dwell or at a non-passenger technical
+    # prefix/suffix produce the exact same passenger arrivals and should not mark the trip ambiguous.
+    resolved = frozenset(dwell) | frozenset(
+        index
+        for index, stop in enumerate(stops)
+        if stop.get("stop_execution_class") in {"technical_prefix", "technical_suffix"}
+    )
+    ambiguous = _is_ambiguous(selected, states, candidates, resolved_indexes=resolved)
     selected = tuple(dwell.get(index, candidate) for index, candidate in enumerate(selected))
     operational: list[dict[str, Any]] = []
     passenger: list[dict[str, Any]] = []

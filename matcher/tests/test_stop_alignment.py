@@ -704,3 +704,74 @@ def test_distinct_revisit_over_60s_apart_remains_ambiguous() -> None:
 
     assert result.ambiguous
     assert result.operational_crossings[0]["alignment_confidence"] == "medium"
+
+
+def test_terminal_dwell_resolves_destination_loop_pass_ambiguity() -> None:
+    stops = _with_schedule([_stop(1, 0.0), _stop(2, 0.006), _stop(3, 0.012)])
+    stops[2]["arrival_time_seconds"] = stops[2]["departure_time_seconds"] = 25 * 3600 + 480
+    # Bus passes within 250 m of destination (0.012) at t=360, loops out to 0.018, then enters destination
+    # at t=540 and dwells within 50 m at t=570..600. Both passes sit within AMBIGUITY_COST of each other,
+    # but terminal_dwell_crossings definitively pins stop 3 to the final dwell.
+    pings = [
+        _ping(0, 0.0),
+        _ping(60, 0.0),
+        _ping(120, 0.004),
+        _ping(240, 0.006),
+        _ping(360, 0.012),
+        _ping(420, 0.018),
+        _ping(480, 0.018),
+        _ping(540, 0.0105),
+        _ping(570, 0.012),
+        _ping(600, 0.012),
+    ]
+    execution = _execution(
+        service_date=date(2026, 1, 14),
+        source_ping_start_time=BASE,
+        ownership_interval_start_time=BASE + timedelta(seconds=120),
+        ownership_interval_end_time=BASE + timedelta(seconds=540),
+        source_ping_end_time=BASE + timedelta(seconds=540),
+    )
+
+    result = align_stop_crossings(execution, stops, pings)
+
+    assert not result.ambiguous
+    assert [row["stop_sequence"] for row in result.passenger_arrivals] == [1, 2, 3]
+    assert result.passenger_arrivals[-1]["actual_arrival_time"] == BASE + timedelta(seconds=570)
+    assert "terminal_dwell_crossing" in result.passenger_arrivals[-1]["alignment_evidence"]
+
+
+def test_technical_suffix_revisit_does_not_mark_passenger_trip_ambiguous() -> None:
+    stops = _with_schedule([_stop(1, 0.0), _stop(2, 0.006), _stop(3, 0.012), _stop(4, 0.012, kind="technical_suffix")])
+    for stop in stops:
+        stop["first_passenger_stop_sequence"], stop["last_passenger_stop_sequence"] = 1, 3
+        stop["is_passenger_stop"] = stop["stop_execution_class"] == "passenger"
+    stops[2]["arrival_time_seconds"] = stops[2]["departure_time_seconds"] = 25 * 3600 + 480
+    stops[3]["arrival_time_seconds"] = stops[3]["departure_time_seconds"] = 25 * 3600 + 480
+    # Bus passes within 250 m of both stop 3 and technical_suffix stop 4 on approach, loops out,
+    # and arrives at stop 3's dwell; technical_suffix has no dwell re-timing but must not make
+    # the passenger alignment ambiguous.
+    pings = [
+        _ping(0, 0.0),
+        _ping(60, 0.0),
+        _ping(120, 0.004),
+        _ping(240, 0.006),
+        _ping(360, 0.012),
+        _ping(420, 0.018),
+        _ping(480, 0.018),
+        _ping(540, 0.0105),
+        _ping(570, 0.012),
+        _ping(600, 0.012),
+    ]
+    execution = _execution(
+        service_date=date(2026, 1, 14),
+        source_ping_start_time=BASE,
+        ownership_interval_start_time=BASE + timedelta(seconds=120),
+        ownership_interval_end_time=BASE + timedelta(seconds=540),
+        source_ping_end_time=BASE + timedelta(seconds=540),
+    )
+
+    result = align_stop_crossings(execution, stops, pings)
+
+    assert not result.ambiguous
+    assert [row["stop_sequence"] for row in result.passenger_arrivals] == [1, 2, 3]
+    assert all(row["alignment_confidence"] == "high" for row in result.passenger_arrivals)

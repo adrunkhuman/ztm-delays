@@ -5,7 +5,12 @@ from typing import Any
 
 import pytest
 
-from ztm_matcher.alignment import extract_evidence, resolve_competing_ownership, settle_duty
+from ztm_matcher.alignment import (
+    count_terminal_revisits,
+    extract_evidence,
+    resolve_competing_ownership,
+    settle_duty,
+)
 
 BASE = datetime(2026, 1, 15, 9, tzinfo=UTC)
 
@@ -408,3 +413,142 @@ def test_continuous_terminal_progression_can_accumulate_large_delay() -> None:
     outcomes = settle_duty([first, delayed], evidence)
 
     assert [outcome["execution_status"] for outcome in outcomes] == ["executed", "executed"]
+
+
+def test_count_terminal_revisits_detects_full_and_near_boundary_loops() -> None:
+    straight = [(52.0, 21.0), (52.0, 21.005), (52.0, 21.01), (52.0, 21.02)]
+    assert count_terminal_revisits(straight, 52.0, 21.0) == 0
+
+    # Leaves 250 m (~0.005 deg lon ≈ 340 m at 52°N) and re-enters once.
+    origin_loop = [(52.0, 21.0), (52.0, 21.006), (52.0, 21.001), (52.0, 21.02)]
+    assert count_terminal_revisits(origin_loop, 52.0, 21.0) == 1
+
+    # Two revisits before heading to destination.
+    double_loop = [
+        (52.0, 21.0),
+        (52.0, 21.008),
+        (52.0, 21.001),
+        (52.0, 21.008),
+        (52.0, 21.001),
+        (52.0, 21.02),
+    ]
+    assert count_terminal_revisits(double_loop, 52.0, 21.0) == 2
+
+    # Near-boundary dip to ~240 m (0.0035 deg lon ≈ 240 m at 52°N) caught by the inner radius.
+    near_boundary = [(52.0, 21.0), (52.0, 21.0035), (52.0, 21.0)]
+    assert count_terminal_revisits(near_boundary, 52.0, 21.0) == 1
+
+
+def test_scheduled_origin_loop_starts_at_first_departure_even_after_delayed_prior_trip() -> None:
+    prior = _course("prior", 1)
+    looped = {**_course("looped", 2), "origin_revisits": 1}
+    # Prior trip departs 4 min late (t=4..10). Looped trip leaves on time at t=20, loops via 0.01,
+    # passes origin again at t=23..24 (dur 60 s <= 300 s), then continues to destination at t=35.
+    pings = [
+        _ping(3, 0.0),
+        _ping(4, 0.01),
+        _ping(10, 0.02),
+        _ping(18, 0.0),
+        _ping(19, 0.0),
+        _ping(20, 0.01),
+        _ping(22, 0.01),
+        _ping(23, 0.0),
+        _ping(24, 0.0),
+        _ping(25, 0.01),
+        _ping(35, 0.02),
+    ]
+    outcomes = settle_duty([prior, looped], _evidence(prior, pings) + _evidence(looped, pings))
+
+    assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
+    # Even though t=25 (+5 min) is closer to prior's +4 min delay than t=20 (0 min), the revisit-matched
+    # candidate starting at the real first departure wins.
+    assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=20)
+    assert outcomes[1]["ownership_interval_end_time"] == BASE + timedelta(minutes=35)
+
+
+def test_scheduled_origin_loop_does_not_bridge_across_a_layover() -> None:
+    course = {**_course("looped"), "origin_revisits": 1}
+    # Pre-trip positioning loop at t=0..2 followed by an 8-minute layover at origin (t=2..10, > 300 s)
+    # must not be bridged; departure starts at t=11 after the layover.
+    pings = [
+        _ping(0, 0.0),
+        _ping(1, 0.01),
+        _ping(2, 0.0),
+        _ping(4, 0.0),
+        _ping(6, 0.0),
+        _ping(8, 0.0),
+        _ping(10, 0.0),
+        _ping(11, 0.01),
+        _ping(15, 0.02),
+    ]
+    outcome = settle_duty([course], _evidence(course, pings))[0]
+
+    assert outcome["execution_status"] == "executed"
+    assert outcome["ownership_interval_start_time"] == BASE + timedelta(minutes=11)
+
+
+def test_scheduled_destination_loop_ends_at_final_arrival_and_not_next_trip_loop() -> None:
+    outbound = {**_course("out", 1), "destination_revisits": 1}
+    inbound = {
+        **_course("in", 2),
+        "origin_lat": 52.0,
+        "origin_lon": 21.02,
+        "destination_lat": 52.0,
+        "destination_lon": 21.0,
+        "origin_revisits": 1,
+    }
+    # Outbound passes destination early at t=10 (brief pass), loops outside at t=11..13,
+    # arrives at t=14 and dwells until t=20. Inbound leaves at t=21, passes 21.02 again at t=23,
+    # then reaches 21.0 at t=35.
+    pings = [
+        _ping(0, 0.0),
+        _ping(1, 0.01),
+        _ping(10, 0.02),
+        _ping(11, 0.01),
+        _ping(13, 0.01),
+        _ping(14, 0.02),
+        _ping(16, 0.02),
+        _ping(18, 0.02),
+        _ping(20, 0.02),
+        _ping(21, 0.01),
+        _ping(23, 0.02),
+        _ping(24, 0.01),
+        _ping(35, 0.0),
+    ]
+    outcomes = settle_duty([outbound, inbound], _evidence(outbound, pings) + _evidence(inbound, pings))
+
+    assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
+    assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=14)
+    assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=21)
+
+
+def test_destination_loop_falls_back_to_first_arrival_when_second_blocks_next_trip() -> None:
+    outbound = {**_course("out", 1), "destination_revisits": 1}
+    inbound = {
+        **_course("in", 2),
+        "scheduled_start_time": BASE + timedelta(minutes=18),
+        "scheduled_end_time": BASE + timedelta(minutes=33),
+        "origin_lat": 52.0,
+        "origin_lon": 21.02,
+        "destination_lat": 52.0,
+        "destination_lon": 21.0,
+        "origin_revisits": 1,
+    }
+    # Outbound skipped its destination loop and had a short 2-min layover (t=15..17 <= 300 s);
+    # inbound departed on time at t=18 and passed 21.02 on its origin loop at t=20.
+    # Ending outbound at t=20 would block inbound's real t=18 departure, so outbound falls back to t=15.
+    pings = [
+        _ping(0, 0.0),
+        _ping(1, 0.01),
+        _ping(15, 0.02),
+        _ping(17, 0.02),
+        _ping(18, 0.01),
+        _ping(20, 0.02),
+        _ping(21, 0.01),
+        _ping(35, 0.0),
+    ]
+    outcomes = settle_duty([outbound, inbound], _evidence(outbound, pings) + _evidence(inbound, pings))
+
+    assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
+    assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
+    assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=18)

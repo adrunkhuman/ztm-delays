@@ -8,7 +8,9 @@ from collections.abc import Iterable
 from typing import Any
 
 TERMINAL_RADIUS_METERS = 250
+TERMINAL_REVISIT_INNER_RADIUS_METERS = 230
 TERMINAL_EPISODE_GAP_SECONDS = 180
+MAX_REVISIT_DWELL_SECONDS = 300
 MAX_PATH_STATES = 64
 DELAY_DIVERSE_STATES = 32
 DELAY_BUCKET_SECONDS = 300
@@ -29,6 +31,33 @@ def _distance_meters(lat: float, lon: float, stop_lat: float, stop_lon: float) -
     lat1, lon1, lat2, lon2 = map(math.radians, (lat, lon, stop_lat, stop_lon))
     a = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
     return 12_742_000 * math.asin(math.sqrt(a))
+
+
+def _revisits_at_radius(
+    points: list[tuple[float, float]], terminal_lat: float, terminal_lon: float, radius_m: float
+) -> int:
+    in_zone = False
+    visits = 0
+    for lat, lon in points:
+        distance = _distance_meters(lat, lon, terminal_lat, terminal_lon)
+        if not in_zone:
+            if distance <= radius_m:
+                in_zone = True
+                visits += 1
+        elif distance > radius_m:
+            in_zone = False
+    return max(0, visits - 1)
+
+
+def count_terminal_revisits(points: Iterable[tuple[float, float]], terminal_lat: float, terminal_lon: float) -> int:
+    """Return how many extra times an ordered path re-enters a terminal's radius."""
+    ordered = list(points)
+    if len(ordered) < 3:
+        return 0
+    return max(
+        _revisits_at_radius(ordered, terminal_lat, terminal_lon, TERMINAL_RADIUS_METERS),
+        _revisits_at_radius(ordered, terminal_lat, terminal_lon, TERMINAL_REVISIT_INNER_RADIUS_METERS),
+    )
 
 
 def terminal_courses(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -91,6 +120,7 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
         "source_ping_start_time": source_start,
         "source_ping_end_time": source_end,
         "source_ping_count": len(selected),
+        "revisit_count": 0,
     }
     if course["origin_lat"] is None or course["destination_lat"] is None:
         return [observation]
@@ -126,6 +156,8 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
         else:
             episodes[-1]["end"] = ping["gps_time"]
 
+    origin_revisits = max(0, int(course.get("origin_revisits") or 0))
+    destination_revisits = max(0, int(course.get("destination_revisits") or 0))
     result = [observation]
     for origin_index, origin_episode in enumerate(episodes):
         if origin_episode["state"] not in {"origin", "origin_destination"}:
@@ -134,36 +166,99 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
             continue
         departure_index = origin_index + 1
         departure = episodes[departure_index]
-        destination = None
-        for episode in episodes[departure_index + 1 :]:
-            if episode["state"] in {"destination", "origin_destination"}:
-                destination = episode
-                break
-            if episode["state"] == "origin":
-                break
-        kind = "candidate" if destination else "partial"
-        end = destination["start"] if destination else departure["start"]
-        bounded = [ping for ping in selected if origin_episode["start"] <= ping["gps_time"] <= end]
-        result.append(
-            {
-                **observation,
-                "candidate_kind": kind,
-                "traversal_id": "|".join(
-                    (
-                        str(observation["vehicle_type"]),
-                        str(observation["vehicle_number"]),
-                        origin_episode["start"].isoformat(),
-                        end.isoformat(),
-                    )
-                ),
-                "origin_event_time": origin_episode["start"],
-                "departure_event_time": departure["start"],
-                "destination_event_time": destination["start"] if destination else None,
-                "source_ping_start_time": bounded[0]["gps_time"],
-                "source_ping_end_time": bounded[-1]["gps_time"],
-                "source_ping_count": len(bounded),
-            }
-        )
+        seen_origin_revisits = 0
+        destinations: list[tuple[int, dict[str, Any]]] = []
+        for episode_index in range(departure_index + 1, len(episodes)):
+            episode = episodes[episode_index]
+            previous = episodes[episode_index - 1]
+            gap_from_previous = (episode["start"] - previous["end"]).total_seconds()
+            if not destinations:
+                if episode["state"] in {"destination", "origin_destination"}:
+                    destinations.append((seen_origin_revisits, episode))
+                    if (
+                        destination_revisits == 0
+                        or episode["state"] == "origin_destination"
+                        or (episode["end"] - episode["start"]).total_seconds() > MAX_REVISIT_DWELL_SECONDS
+                    ):
+                        break
+                elif episode["state"] == "origin":
+                    # Bridge a scheduled origin loop only across a brief pass flanked by contiguous outside motion.
+                    if (
+                        seen_origin_revisits < origin_revisits
+                        and previous["state"] == "outside"
+                        and episode_index + 1 < len(episodes)
+                        and episodes[episode_index + 1]["state"] == "outside"
+                        and gap_from_previous <= TERMINAL_EPISODE_GAP_SECONDS
+                        and (episodes[episode_index + 1]["start"] - episode["end"]).total_seconds()
+                        <= TERMINAL_EPISODE_GAP_SECONDS
+                        and (episode["end"] - episode["start"]).total_seconds() <= MAX_REVISIT_DWELL_SECONDS
+                    ):
+                        seen_origin_revisits += 1
+                    else:
+                        break
+            else:
+                if episode["state"] in {"origin", "origin_destination"}:
+                    break
+                if episode["state"] == "destination":
+                    if previous["state"] != "outside" or gap_from_previous > TERMINAL_EPISODE_GAP_SECONDS:
+                        break
+                    destinations.append((seen_origin_revisits + len(destinations), episode))
+                    if (
+                        len(destinations) - 1 >= destination_revisits
+                        or (episode["end"] - episode["start"]).total_seconds() > MAX_REVISIT_DWELL_SECONDS
+                    ):
+                        break
+                elif gap_from_previous > TERMINAL_EPISODE_GAP_SECONDS:
+                    break
+        if not destinations:
+            end = departure["start"]
+            bounded = [ping for ping in selected if origin_episode["start"] <= ping["gps_time"] <= end]
+            result.append(
+                {
+                    **observation,
+                    "candidate_kind": "partial",
+                    "traversal_id": "|".join(
+                        (
+                            str(observation["vehicle_type"]),
+                            str(observation["vehicle_number"]),
+                            origin_episode["start"].isoformat(),
+                            end.isoformat(),
+                        )
+                    ),
+                    "origin_event_time": origin_episode["start"],
+                    "departure_event_time": departure["start"],
+                    "destination_event_time": None,
+                    "source_ping_start_time": bounded[0]["gps_time"],
+                    "source_ping_end_time": bounded[-1]["gps_time"],
+                    "source_ping_count": len(bounded),
+                    "revisit_count": 0,
+                }
+            )
+            continue
+        for revisit_count, destination in destinations:
+            end = destination["start"]
+            bounded = [ping for ping in selected if origin_episode["start"] <= ping["gps_time"] <= end]
+            result.append(
+                {
+                    **observation,
+                    "candidate_kind": "candidate",
+                    "traversal_id": "|".join(
+                        (
+                            str(observation["vehicle_type"]),
+                            str(observation["vehicle_number"]),
+                            origin_episode["start"].isoformat(),
+                            end.isoformat(),
+                        )
+                    ),
+                    "origin_event_time": origin_episode["start"],
+                    "departure_event_time": departure["start"],
+                    "destination_event_time": destination["start"],
+                    "source_ping_start_time": bounded[0]["gps_time"],
+                    "source_ping_end_time": bounded[-1]["gps_time"],
+                    "source_ping_count": len(bounded),
+                    "revisit_count": revisit_count,
+                }
+            )
     return result
 
 
@@ -210,8 +305,9 @@ def _path_signature(path: dict[str, Any], ordered: list[dict[str, Any]]) -> tupl
 
 
 def _better_path(left: dict[str, Any], right: dict[str, Any], ordered: list[dict[str, Any]]) -> bool:
-    return (-left["executed"], left["timing_cost"], _path_signature(left, ordered)) < (
+    return (-left["executed"], -left["revisits_matched"], left["timing_cost"], _path_signature(left, ordered)) < (
         -right["executed"],
+        -right["revisits_matched"],
         right["timing_cost"],
         _path_signature(right, ordered),
     )
@@ -235,6 +331,7 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
                 "previous_destination": None,
                 "delay": None,
                 "executed": 0,
+                "revisits_matched": 0,
                 "timing_cost": 0.0,
             }
         }
@@ -276,6 +373,7 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
                         "previous_destination": candidate["destination_event_time"],
                         "delay": delay,
                         "executed": state["executed"] + 1,
+                        "revisits_matched": state["revisits_matched"] + int(candidate.get("revisit_count") or 0),
                         "timing_cost": timing_cost,
                     }
                     key = (traversal_id, delay)
@@ -286,6 +384,7 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
                 next_states.items(),
                 key=lambda item: (
                     -item[1]["executed"],
+                    -item[1]["revisits_matched"],
                     item[1]["timing_cost"],
                     _path_signature(item[1], ordered),
                     str(item[0]),
@@ -301,6 +400,7 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
                 key=lambda item: (
                     math.inf if item[0] is None else abs(item[0]),
                     -item[1][1]["executed"],
+                    -item[1][1]["revisits_matched"],
                     item[1][1]["timing_cost"],
                     _path_signature(item[1][1], ordered),
                 ),
@@ -311,7 +411,12 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
             states = dict(retained[:MAX_PATH_STATES])
         best = min(
             states.values(),
-            key=lambda path: (-path["executed"], path["timing_cost"], _path_signature(path, ordered)),
+            key=lambda path: (
+                -path["executed"],
+                -path["revisits_matched"],
+                path["timing_cost"],
+                _path_signature(path, ordered),
+            ),
         )
         if best["executed"]:
             paths.append({**best, "vehicle_number": vehicle})
@@ -319,6 +424,7 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
     paths.sort(
         key=lambda path: (
             -path["executed"],
+            -path["revisits_matched"],
             path["timing_cost"],
             path["vehicle_number"],
             _path_signature(path, ordered),
@@ -380,6 +486,7 @@ def _fill_winning_path_gaps(
         chosen = min(
             candidates,
             key=lambda item: (
+                -int(item.get("revisit_count") or 0),
                 abs((item["departure_event_time"] - course["scheduled_start_time"]).total_seconds() - expected_delay),
                 item["origin_event_time"],
                 item["destination_event_time"],
@@ -398,6 +505,8 @@ def _ambiguous_trip_ids(ordered: list[dict[str, Any]], paths: list[dict[str, Any
     winning_path = paths[0]
     for path in paths[1:]:
         if path["executed"] != winning_path["executed"]:
+            break
+        if path["revisits_matched"] != winning_path["revisits_matched"]:
             break
         if path["timing_cost"] - winning_path["timing_cost"] > PATH_TIMING_TIE_SECONDS:
             break
