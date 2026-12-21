@@ -58,6 +58,7 @@ TRAVERSAL_EVIDENCE_SCHEMA = pa.schema(
         pa.field("source_ping_start_time", pa.timestamp("us", tz="UTC")),
         pa.field("source_ping_end_time", pa.timestamp("us", tz="UTC")),
         pa.field("source_ping_count", pa.int64()),
+        pa.field("revisit_count", pa.int64()),
     ]
 )
 

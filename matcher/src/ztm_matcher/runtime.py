@@ -22,6 +22,9 @@ import pyarrow.parquet as pq
 
 from ztm_matcher.alignment import (
     EVIDENCE_WINDOW_MARGIN_SECONDS,
+    TERMINAL_RADIUS_METERS,
+    _distance_meters,
+    count_terminal_revisits,
     extract_evidence,
     resolve_competing_ownership,
     settle_duty,
@@ -30,7 +33,7 @@ from ztm_matcher.config import RunConfig
 from ztm_matcher.errors import fail
 from ztm_matcher.facts import build_facts
 from ztm_matcher.gps import discover, hourly_counts, normalize
-from ztm_matcher.gtfs import Snapshot, load, select
+from ztm_matcher.gtfs import Snapshot, load, select, shape_terminal_revisits
 from ztm_matcher.schemas import (
     DUTY_EXECUTION_SCHEMA,
     EXECUTION_SCHEMA_VERSION,
@@ -673,8 +676,10 @@ class ReconstructionRun:
         self._write_trip_universe(rows, snapshot, settled_passenger_trips, work / "trip_universe.parquet")
         schedule_sql = _quoted_path(work / "duty_schedule.parquet")
         semantics_sql = _quoted_path(semantics_path)
-        terminal_sql = _quoted_path(work / ".terminal_courses.parquet")
-        self._connection().execute(
+        terminal_raw_path = work / ".terminal_courses.raw.parquet"
+        terminal_raw_sql = _quoted_path(terminal_raw_path)
+        connection = self._connection()
+        connection.execute(
             f"""
             copy (
                 with course_stops as (
@@ -705,10 +710,95 @@ class ReconstructionRun:
                 from course_stops
                 group by all
                 order by service_date, duty_chain_id, trip_order, trip_id
-            ) to '{terminal_sql}' (format parquet, compression zstd)
+            ) to '{terminal_raw_sql}' (format parquet, compression zstd)
             """
         )
+        try:
+            self._attach_terminal_revisits(terminal_raw_path, work / ".terminal_courses.parquet", snapshot)
+        finally:
+            terminal_raw_path.unlink(missing_ok=True)
         return len(rows)
+
+    def _attach_terminal_revisits(self, source_path: Path, output_path: Path, snapshot: Snapshot) -> None:
+        """Annotate each course with scheduled origin/destination terminal revisit counts."""
+        connection = self._connection()
+        source_sql = _quoted_path(source_path)
+        output_sql = _quoted_path(output_path)
+        distinct_courses = connection.execute(
+            f"""
+            select distinct trip_id, shape_id, origin_lat, origin_lon, destination_lat, destination_lon
+            from read_parquet('{source_sql}')
+            where origin_lat is not null and origin_lon is not null
+              and destination_lat is not null and destination_lon is not null
+            """
+        ).fetchall()
+        queries_by_shape: dict[str, set[tuple[float, float, float, float]]] = {}
+        for _, shape_id, origin_lat, origin_lon, destination_lat, destination_lon in distinct_courses:
+            if shape_id:
+                queries_by_shape.setdefault(str(shape_id), set()).add(
+                    (float(origin_lat), float(origin_lon), float(destination_lat), float(destination_lon))
+                )
+        shape_revisits = shape_terminal_revisits(self.config.gtfs_zip, queries_by_shape)
+        revisit_rows: list[dict[str, Any]] = []
+        for trip_id, shape_id, origin_lat, origin_lon, destination_lat, destination_lon in distinct_courses:
+            o_lat, o_lon = float(origin_lat), float(origin_lon)
+            d_lat, d_lon = float(destination_lat), float(destination_lon)
+            if _distance_meters(o_lat, o_lon, d_lat, d_lon) <= TERMINAL_RADIUS_METERS:
+                origin_rev, destination_rev = 0, 0
+            else:
+                shape_o, shape_d = shape_revisits.get((str(shape_id or ""), o_lat, o_lon, d_lat, d_lon), (0, 0))
+                stop_coords = [
+                    (snapshot.stops[item.stop_id].stop_lat, snapshot.stops[item.stop_id].stop_lon)
+                    for item in sorted(snapshot.stop_times.get(str(trip_id), []), key=lambda row: row.stop_sequence)
+                    if item.stop_id in snapshot.stops
+                ]
+                origin_rev = max(shape_o, count_terminal_revisits(stop_coords, o_lat, o_lon))
+                destination_rev = max(shape_d, count_terminal_revisits(stop_coords, d_lat, d_lon))
+            if origin_rev or destination_rev:
+                revisit_rows.append(
+                    {
+                        "trip_id": str(trip_id),
+                        "origin_lat": o_lat,
+                        "origin_lon": o_lon,
+                        "destination_lat": d_lat,
+                        "destination_lon": d_lon,
+                        "origin_revisits": origin_rev,
+                        "destination_revisits": destination_rev,
+                    }
+                )
+        revisit_schema = pa.schema(
+            [
+                pa.field("trip_id", pa.string()),
+                pa.field("origin_lat", pa.float64()),
+                pa.field("origin_lon", pa.float64()),
+                pa.field("destination_lat", pa.float64()),
+                pa.field("destination_lon", pa.float64()),
+                pa.field("origin_revisits", pa.int64()),
+                pa.field("destination_revisits", pa.int64()),
+            ]
+        )
+        revisit_table = pa.Table.from_pylist(revisit_rows, schema=revisit_schema)
+        connection.register("terminal_revisits_lookup", revisit_table)
+        try:
+            connection.execute(
+                f"""
+                copy (
+                    select courses.*,
+                        coalesce(rev.origin_revisits, 0) as origin_revisits,
+                        coalesce(rev.destination_revisits, 0) as destination_revisits
+                    from read_parquet('{source_sql}') as courses
+                    left join terminal_revisits_lookup as rev
+                        on courses.trip_id = rev.trip_id
+                        and courses.origin_lat = rev.origin_lat
+                        and courses.origin_lon = rev.origin_lon
+                        and courses.destination_lat = rev.destination_lat
+                        and courses.destination_lon = rev.destination_lon
+                    order by courses.service_date, courses.duty_chain_id, courses.trip_order, courses.trip_id
+                ) to '{output_sql}' (format parquet, compression zstd)
+                """
+            )
+        finally:
+            connection.unregister("terminal_revisits_lookup")
 
     def _write_trip_universe(
         self,
@@ -915,6 +1005,8 @@ class ReconstructionRun:
                         course["origin_lon"],
                         course["destination_lat"],
                         course["destination_lon"],
+                        int(course.get("origin_revisits") or 0),
+                        int(course.get("destination_revisits") or 0),
                     )
                     patterns.setdefault(pattern, []).append(course)
                 for pattern_courses in patterns.values():

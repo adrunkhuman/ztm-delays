@@ -13,6 +13,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+from ztm_matcher.alignment import TERMINAL_RADIUS_METERS, _distance_meters, count_terminal_revisits
 from ztm_matcher.errors import fail
 from ztm_matcher.time import WARSAW, warsaw_scheduled_time
 
@@ -435,3 +436,96 @@ def chain_id(snapshot_id: str, service_date: date, source: str, source_id: str) 
         separators=(",", ":"),
     )
     return hashlib.md5(value.encode(), usedforsecurity=False).hexdigest()
+
+
+def _evaluate_shape_revisits(
+    shape_id: str,
+    points: list[tuple[int, float, float]],
+    endpoints: set[tuple[float, float, float, float]],
+    results: dict[tuple[str, float, float, float, float], tuple[int, int]],
+) -> None:
+    points.sort(key=lambda item: item[0])
+    coords = [(lat, lon) for _, lat, lon in points]
+    for origin_lat, origin_lon, destination_lat, destination_lon in endpoints:
+        key = (shape_id, origin_lat, origin_lon, destination_lat, destination_lon)
+        if _distance_meters(origin_lat, origin_lon, destination_lat, destination_lon) <= TERMINAL_RADIUS_METERS:
+            results[key] = (0, 0)
+        else:
+            results[key] = (
+                count_terminal_revisits(coords, origin_lat, origin_lon),
+                count_terminal_revisits(coords, destination_lat, destination_lon),
+            )
+
+
+def shape_terminal_revisits(
+    path: Path, queries_by_shape: dict[str, set[tuple[float, float, float, float]]]
+) -> dict[tuple[str, float, float, float, float], tuple[int, int]]:
+    """Stream shapes.txt to count scheduled origin and destination terminal revisits."""
+    if not queries_by_shape:
+        return {}
+    results: dict[tuple[str, float, float, float, float], tuple[int, int]] = {}
+    flushed: set[str] = set()
+    out_of_order: set[str] = set()
+    with zipfile.ZipFile(path) as archive:
+        with archive.open("shapes.txt") as member:
+            reader = csv.reader(io.TextIOWrapper(member, encoding="utf-8-sig", newline=""))
+            header = next(reader, None) or []
+            columns = {name: index for index, name in enumerate(header)}
+            missing = REQUIRED["shapes.txt"] - set(columns)
+            if missing:
+                raise fail("schema_drift", f"shapes.txt missing columns: {', '.join(sorted(missing))}", 11)
+            shape_col = columns["shape_id"]
+            seq_col = columns["shape_pt_sequence"]
+            lat_col = columns["shape_pt_lat"]
+            lon_col = columns["shape_pt_lon"]
+            current_shape: str | None = None
+            current_points: list[tuple[int, float, float]] = []
+            for row in reader:
+                shape_id = _string(row[shape_col])
+                if shape_id != current_shape:
+                    if current_shape is not None and current_shape in queries_by_shape:
+                        if current_shape in flushed:
+                            out_of_order.add(current_shape)
+                        else:
+                            _evaluate_shape_revisits(
+                                current_shape, current_points, queries_by_shape[current_shape], results
+                            )
+                            flushed.add(current_shape)
+                    current_shape = shape_id
+                    current_points = []
+                if shape_id not in queries_by_shape:
+                    continue
+                try:
+                    lat, lon = float(_string(row[lat_col])), float(_string(row[lon_col]))
+                except ValueError as exc:
+                    raise fail("invalid_data", "invalid shapes.txt coordinates", 12) from exc
+                current_points.append((_integer(row[seq_col], "shape_pt_sequence"), lat, lon))
+            if current_shape is not None and current_shape in queries_by_shape:
+                if current_shape in flushed:
+                    out_of_order.add(current_shape)
+                else:
+                    _evaluate_shape_revisits(current_shape, current_points, queries_by_shape[current_shape], results)
+        if out_of_order:
+            buffered: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
+            with archive.open("shapes.txt") as member:
+                reader = csv.reader(io.TextIOWrapper(member, encoding="utf-8-sig", newline=""))
+                header = next(reader, None) or []
+                columns = {name: index for index, name in enumerate(header)}
+                shape_col = columns["shape_id"]
+                seq_col = columns["shape_pt_sequence"]
+                lat_col = columns["shape_pt_lat"]
+                lon_col = columns["shape_pt_lon"]
+                for row in reader:
+                    shape_id = _string(row[shape_col])
+                    if shape_id not in out_of_order:
+                        continue
+                    buffered[shape_id].append(
+                        (
+                            _integer(row[seq_col], "shape_pt_sequence"),
+                            float(_string(row[lat_col])),
+                            float(_string(row[lon_col])),
+                        )
+                    )
+            for shape_id, points in buffered.items():
+                _evaluate_shape_revisits(shape_id, points, queries_by_shape[shape_id], results)
+    return results
