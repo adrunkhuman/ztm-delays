@@ -159,11 +159,22 @@ class FakeClient:
 
 def test_promotion_requires_beating_timetable_and_lookup_on_held_out_days() -> None:
     pipeline = _load("planner_pipeline")
-    good = {"metrics": {"segment_mae_s": {"timetable": 27.3, "lookup": 18.2, "model": 17.6}}}
-    assert pipeline.promotable(good)[0]
-    assert not pipeline.promotable({"metrics": {"segment_mae_s": {"timetable": 27.3, "lookup": 18.2, "model": 18.5}}})[
-        0
-    ]
+    good = {
+        "metrics": {
+            "ride_mae_s": {"timetable": 97.4, "lookup": 67.0, "model": 64.0},
+            "segment_mae_s": {"timetable": 27.3, "lookup": 18.2, "model": 18.3},
+        }
+    }
+    ok, reason = pipeline.promotable(good)
+    assert ok
+    assert "ride error" in reason
+    assert "segment MAE" in reason
+    assert not pipeline.promotable(
+        {"metrics": {"ride_mae_s": {"timetable": 97.4, "lookup": 67.0, "model": 67.5}}}
+    )[0]
+    assert not pipeline.promotable(
+        {"metrics": {"segment_mae_s": {"timetable": 27.3, "lookup": 18.2, "model": 17.6}}}
+    )[0]
     assert not pipeline.promotable({"metrics": {}})[0]
 
 

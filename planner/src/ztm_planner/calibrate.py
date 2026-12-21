@@ -27,15 +27,17 @@ def bucket_edges() -> list[tuple[float, float]]:
 
 
 def pairs(con: duckdb.DuckDBPyConnection, predicted: str, seed: int = 1) -> pa.Table:
-    """A->B pairs from ``predicted(trip_key, b_seq, service_date, is_tram, a_sched_sod, actual_s, pred)``."""
+    """A->B pairs summed over actual, scheduled, lookup and predicted segment seconds."""
     cols = con.execute(
         "select trip_key, b_seq, isodow(service_date) <= 5 as weekday, is_tram, a_sched_sod, "
-        f"actual_s::double as actual_s, pred from {predicted} "
-        "order by trip_key, b_seq"
+        f"actual_s::double as actual_s, sched_s::double as sched_s, lookup_pred::double as lookup_pred, pred "
+        f"from {predicted} order by trip_key, b_seq"
     ).fetchnumpy()
     trip, seq = cols["trip_key"], cols["b_seq"]
     if len(trip) == 0:
-        return pa.table({"is_tram": [], "weekday": [], "hour": [], "actual": [], "pred": []})
+        return pa.table(
+            {"is_tram": [], "weekday": [], "hour": [], "actual": [], "sched": [], "lookup": [], "pred": []}
+        )
     brk = np.ones(len(trip), dtype=bool)
     brk[1:] = (trip[1:] != trip[:-1]) | (seq[1:] != seq[:-1] + 1)
     starts = np.flatnonzero(brk)
@@ -44,7 +46,7 @@ def pairs(con: duckdb.DuckDBPyConnection, predicted: str, seed: int = 1) -> pa.T
     first = np.concatenate([starts, starts + np.minimum(i, j)])
     last = np.concatenate([starts + lens - 1, starts + np.maximum(i, j)])
     sums = {}
-    for name in ("actual_s", "pred"):
+    for name in ("actual_s", "sched_s", "lookup_pred", "pred"):
         cumulative = np.concatenate([[0.0], np.cumsum(cols[name], dtype=np.float64)])
         sums[name] = cumulative[last + 1] - cumulative[first]
     return pa.table(
@@ -53,6 +55,8 @@ def pairs(con: duckdb.DuckDBPyConnection, predicted: str, seed: int = 1) -> pa.T
             "weekday": cols["weekday"][first],
             "hour": (cols["a_sched_sod"][first] // 3600) % 24,
             "actual": sums["actual_s"],
+            "sched": sums["sched_s"],
+            "lookup": sums["lookup_pred"],
             "pred": sums["pred"],
         }
     )

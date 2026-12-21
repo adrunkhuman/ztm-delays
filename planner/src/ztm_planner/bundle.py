@@ -49,13 +49,13 @@ def write(
     tmp.rename(out_dir)
 
 
-def load(con: duckdb.DuckDBPyConnection, directory: Path) -> tuple[lgb.Booster, dict]:
-    """Load bundle tables into ``con`` (lookup under prefix ``m_``) and return the booster and metadata."""
-    lookup.load(con, directory, "m_")
+def load(con: duckdb.DuckDBPyConnection, directory: Path) -> tuple[lgb.Booster, dict, tuple[tuple[str, ...], ...]]:
+    """Load bundle tables into ``con`` (lookup under prefix ``m_``) and return booster, metadata, and lookup levels."""
+    levels = lookup.load(con, directory, "m_")
     for name in ("line_map", "ride_range", "stop_slots", "stop_eps"):
         con.execute(f"create or replace table {name} as select * from read_parquet('{directory / f'{name}.parquet'}')")
     meta = json.loads((directory / META_FILE).read_text(encoding="utf-8"))
-    return lgb.Booster(model_file=str(directory / MODEL_FILE)), meta
+    return lgb.Booster(model_file=str(directory / MODEL_FILE)), meta, levels
 
 
 def _check_columns(con: duckdb.DuckDBPyConnection, path: Path, expected: tuple[str, ...]) -> None:

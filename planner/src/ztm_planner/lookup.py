@@ -15,7 +15,15 @@ if TYPE_CHECKING:
     import duckdb
 
 BASE = ("is_tram", "daytype", "hr", "sched_b")
-LEVELS = (("grp", "daytype", "hr"), ("seg",), ("seg", "daytype", "hr"))
+LEVELS = (
+    ("grp", "daytype", "hr"),
+    ("seg",),
+    ("seg", "daytype", "hr"),
+    ("seg", "dow", "hr"),
+    ("seg", "daytype", "half_hr"),
+    ("seg", "line", "daytype", "hb"),
+)
+LEGACY_LEVEL_COUNT = 3  # bundles written before the finer dow/half_hr/line levels were added
 TABLES = ("base", "fallback", *(f"l{k}" for k in range(1, len(LEVELS) + 1)), "lr_seg", "lr_seghb")
 TOP = f"p{len(LEVELS)}"
 
@@ -56,12 +64,18 @@ def _base_join(prefix: str) -> str:
     return f" left join {prefix}base b on {on} left join {prefix}fallback f on f.is_tram = s.is_tram"
 
 
-def apply(con: duckdb.DuckDBPyConnection, source: str, target: str, prefix: str) -> None:
+def apply(
+    con: duckdb.DuckDBPyConnection,
+    source: str,
+    target: str,
+    prefix: str,
+    levels: tuple[tuple[str, ...], ...] = LEVELS,
+) -> None:
     """Create ``target``: ``source`` plus cumulative level predictions p0..pK, level counts and long-run means."""
     joins = _base_join(prefix)
     cols = ["coalesce(b.p0, f.fb) as p0"]
     pred = "coalesce(b.p0, f.fb)"
-    for k, keys in enumerate(LEVELS, 1):
+    for k, keys in enumerate(levels, 1):
         joins += f" left join {prefix}l{k} l{k} on " + " and ".join(f"l{k}.{key} = s.{key}" for key in keys)
         pred += f" + coalesce(l{k}.adj{k}, 0)"
         cols += [f"{pred} as p{k}", f"coalesce(l{k}.n{k}, 0) as n{k}"]
@@ -83,8 +97,13 @@ def save(con: duckdb.DuckDBPyConnection, prefix: str, directory: Path) -> None:
         con.execute(f"copy {prefix}{name} to '{directory / f'lookup_{name}.parquet'}' (format parquet)")
 
 
-def load(con: duckdb.DuckDBPyConnection, directory: Path, prefix: str) -> None:
-    """Load tables written by ``save`` under ``prefix``."""
-    for name in TABLES:
-        path = Path(directory) / f"lookup_{name}.parquet"
+def load(con: duckdb.DuckDBPyConnection, directory: Path, prefix: str) -> tuple[tuple[str, ...], ...]:
+    """Load tables written by ``save`` under ``prefix``; supports legacy 3-level bundles until cutover."""
+    root = Path(directory)
+    has_rich = (root / f"lookup_l{LEGACY_LEVEL_COUNT + 1}.parquet").exists()
+    levels = LEVELS if has_rich else LEVELS[:LEGACY_LEVEL_COUNT]
+    names = ("base", "fallback", *(f"l{k}" for k in range(1, len(levels) + 1)), "lr_seg", "lr_seghb")
+    for name in names:
+        path = root / f"lookup_{name}.parquet"
         con.execute(f"create or replace table {prefix}{name} as select * from read_parquet('{path}')")
+    return levels

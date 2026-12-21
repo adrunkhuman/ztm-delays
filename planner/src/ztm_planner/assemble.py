@@ -13,10 +13,16 @@ if TYPE_CHECKING:
 
 
 def model_rows(
-    con: duckdb.DuckDBPyConnection, rows: str, target: str, prefix: str, daily: str, asof: date | None
+    con: duckdb.DuckDBPyConnection,
+    rows: str,
+    target: str,
+    prefix: str,
+    daily: str,
+    asof: date | None,
+    levels: tuple[tuple[str, ...], ...] = lookup.LEVELS,
 ) -> None:
     """Create ``target`` from featured segment rows using lookup tables ``prefix``."""
-    lookup.apply(con, rows, f"{target}_lk", prefix)
+    lookup.apply(con, rows, f"{target}_lk", prefix, levels=levels)
     finish(con, f"{target}_lk", target, daily, asof)
     con.execute(f"drop table {target}_lk")
 

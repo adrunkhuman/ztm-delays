@@ -79,7 +79,8 @@ def train(inputs: TrainInputs, workdir: Path, out_dir: Path, version: str, resou
     con.register("cal_pred_src", _predict_by_day(con, booster_a, "cal_all", resources.threads))
     con.execute(
         "create or replace table cal_pred as select c.trip_key, c.b_seq, c.service_date, c.is_tram, c.a_sched_sod, "
-        "c.actual_s, c.sched_s, c.p3 as lookup_pred, p.pred from cal_all c join cal_pred_src p using (row_id)"
+        f"c.actual_s, c.sched_s, c.{lookup.TOP} as lookup_pred, p.pred "
+        "from cal_all c join cal_pred_src p using (row_id)"
     )
     con.unregister("cal_pred_src")
     pairs = calibrate.pairs(con, "cal_pred")
@@ -151,10 +152,13 @@ def _metrics(con: duckdb.DuckDBPyConnection, pairs: pa.Table) -> dict:
         "from cal_pred",
     )
     con.register("pairs_eval", pairs)
-    pair = one(
+    ride = one(
         con,
-        "select avg(abs(p.actual - p.pred)), "
-        "avg((p.actual between p.pred * r.low_ratio and p.pred * r.high_ratio)::int) "
+        "select avg(abs(actual - sched)), avg(abs(actual - lookup)), avg(abs(actual - pred)) from pairs_eval",
+    )
+    coverage = one(
+        con,
+        "select avg((p.actual between p.pred * r.low_ratio and p.pred * r.high_ratio)::int) "
         "from pairs_eval p join ride_range r on r.is_tram = p.is_tram and r.weekday = p.weekday "
         "and r.hour = p.hour and p.pred > r.min_ride_s and p.pred <= r.max_ride_s",
     )
@@ -162,8 +166,9 @@ def _metrics(con: duckdb.DuckDBPyConnection, pairs: pa.Table) -> dict:
     return {
         "calibration_segments": int(seg[3]),
         "segment_mae_s": {"timetable": _round(seg[0]), "lookup": _round(seg[1]), "model": _round(seg[2])},
-        "pair_mae_s": _round(pair[0]),
-        "range_coverage_calibration_days": _round(pair[1], 4),  # fitted on these days: optimistic
+        "ride_mae_s": {"timetable": _round(ride[0]), "lookup": _round(ride[1]), "model": _round(ride[2])},
+        "pair_mae_s": _round(ride[2]),
+        "range_coverage_calibration_days": _round(coverage[0], 4),  # fitted on these days: optimistic
     }
 
 
