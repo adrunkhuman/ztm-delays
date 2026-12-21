@@ -10,8 +10,8 @@ A segment is the ride between two consecutive scheduled stops of one trip. Any A
 
 | Part | What it does |
 | --- | --- |
-| Lookup | Mean segment time by mode × day type × hour × scheduled length, then residual adjustments per stop-group pair, segment, and segment × day type × hour, each shrunk toward its parent by 20 pseudo-observations. A new stop post inherits its stop group's behaviour. |
-| LightGBM | Learns the lookup's residual from lookup levels (out of fold by week), schedule, distance, time, calendar, line, position, request stops, the last 7 days' shift against the long-run mean, and hourly weather. Precipitation, snow and freezing risk are monotone: they never make a ride faster. |
+| Lookup | Mean segment time by mode × day type × hour × scheduled length, then residual adjustments per stop-group pair, segment, segment × day type × hour, segment × day of week × hour, segment × day type × half-hour, and segment × line × day type × hour band, each shrunk toward its parent by 20 pseudo-observations. A new stop post inherits its stop group's behaviour. |
+| LightGBM | Learns the lookup's residual from lookup levels (out of fold by week), schedule, distance, time, calendar, line, position, request stops, the last 7 days' shift against the long-run mean, and hourly/3-hour precipitation. Precipitation is monotone: rain never makes a ride faster. |
 | Ride ranges | 10th and 90th percentiles of actual/predicted A→B rides per mode × hour × predicted length, from the held-out week; the time band (night, weekday peak, other) where an hour has fewer than 150 pairs. |
 | Stop tables | Computed in BigQuery: median and 90th-percentile delay per line × direction × stop × day type × hour, falling back to coarser slots. The "be at the stop" margin is the quantile that kept at most 1% of vehicles more than 30 s early on the held-out week, chosen per mode × time band, and is never later than the timetable. |
 
@@ -21,7 +21,7 @@ Missing features, including unseen lines and unavailable numerical or weather va
 
 ## Training and scoring
 
-Training holds out the window's last 7 days. On them it early-stops LightGBM, calibrates ride ranges and measures errors, then refits everything on the full window. The DAG promotes a bundle only if, on that week, the model beats the lookup and the lookup beats the timetable.
+Training holds out the window's last 7 days. On them it early-stops LightGBM, calibrates ride ranges and measures errors, then refits everything on the full window. The DAG promotes a bundle only if, on that week, the model beats the lookup and the lookup beats the timetable on held-out A→B rides.
 
 Scoring expands the latest GTFS snapshot for 7 days, plus yesterday's service date from the previous snapshot for night trips after midnight. It predicts bus and tram segments one service date at a time; recent conditions are the 7 days up to the last published day. Metro runs are expanded at the headways in `frequencies.txt`; metro and SKM ride times and boarding deadlines follow the timetable, with a fixed 60 s late-arrival margin for SKM and none for metro. Each trip keeps its duty (GTFS `block_id`), its brigade as the GPS feed reports it and its shape; stops keep their coordinates and distance along the shape, for live positions. Shape ids are only unique within a snapshot: yesterday's trips use an identical shape of today's snapshot or a `p:`-prefixed copy. The artifact is written atomically, readable by other users.
 

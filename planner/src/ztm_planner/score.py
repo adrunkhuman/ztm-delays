@@ -70,8 +70,11 @@ def score(
     db_path = workdir / "score.duckdb"
     db_path.unlink(missing_ok=True)
     con = connect(resources, str(db_path))
-    booster, meta = bundle.load(con, bundle_dir)
-    model_features = model.bundle_features(booster, meta)
+    booster, meta, lookup_levels = bundle.load(con, bundle_dir)
+    model_features = model.bundle_features(booster, meta, lookup_levels=len(lookup_levels))
+    needed_levels = int(model.base_column(model_features)[1:])
+    if len(lookup_levels) < needed_levels:
+        raise ValueError(f"bundle has {len(lookup_levels)} lookup levels but model expects p{needed_levels}")
     first, last = start - timedelta(days=1), start + timedelta(days=days - 1)
     features.register_holidays(con, first, last)
     if previous_gtfs_zip is not None:
@@ -91,7 +94,7 @@ def score(
     con.execute("create or replace table seg_pred (trip_key bigint, b_seq integer, pred double)")
     for (day,) in con.execute("select distinct service_date from seg_feat order by 1").fetchall():
         con.execute(f"create or replace table chunk as select * from seg_feat where service_date = date '{day}'")
-        assemble.model_rows(con, "chunk", "chunk_model", "m_", "recent_daily", asof)
+        assemble.model_rows(con, "chunk", "chunk_model", "m_", "recent_daily", asof, levels=lookup_levels)
         pred = model.predict(booster, con, "chunk_model", resources.threads, model_features)
         keys = con.execute("select trip_key, b_seq from chunk_model order by row_id").fetchnumpy()
         con.register("chunk_pred", pa.table({**keys, "pred": np.maximum(pred, 0.0)}))

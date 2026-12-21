@@ -9,12 +9,13 @@ from pathlib import Path
 
 import conftest
 import duckdb
+import numpy as np
 import osmium
 import osmium.osm.mutable
 import pytest
 from conftest import METRO_RUNS, SCORE_START, STOPS, TRAIN_END, TRAIN_START, peak_factor, write_gtfs
 
-from ztm_planner import artifact, calendar, features, footpaths, gtfs, lookup, score, weather
+from ztm_planner import artifact, calendar, features, footpaths, gtfs, lookup, model, score, weather
 from ztm_planner.cli import main
 from ztm_planner.db import one
 from ztm_planner.settings import RAIL_LATE_S, SHRINK, STATION_ACCESS_S, WALK_SPEED_MPS, Resources
@@ -327,11 +328,61 @@ def test_training_writes_a_complete_bundle_that_beats_the_timetable(trained: Pat
     assert {"gbm.txt", "meta.json", "line_map.parquet", "ride_range.parquet", "stop_slots.parquet"} <= names
     assert {f"lookup_{t}.parquet" for t in lookup.TABLES} <= names
     meta = json.loads((trained / "meta.json").read_text())
+    assert meta["features"] == list(model.FEATURES)
     mae = meta["metrics"]["segment_mae_s"]
     assert mae["model"] < mae["timetable"]
+    ride_mae = meta["metrics"]["ride_mae_s"]
+    assert ride_mae["model"] < ride_mae["timetable"]
+    assert meta["metrics"]["pair_mae_s"] == ride_mae["model"]
     con = duckdb.connect()
     ranges = one(con, f"select count(*), bool_and(low_ratio < high_ratio) from '{trained / 'ride_range.parquet'}'")
     assert ranges == (2 * 2 * 24 * 8, True)  # complete mode x weekday x hour x bucket grid
+
+
+def test_scoring_supports_legacy_3_level_bundle_and_rejects_mismatched_levels(
+    tmp_path: Path, world: dict[str, Path], trained: Path
+) -> None:
+    import shutil
+
+    import lightgbm as lgb
+
+    # Simulate an existing 3-level, 31-feature production bundle in GCS before Sunday's first retrain.
+    legacy = tmp_path / "legacy_bundle"
+    shutil.copytree(trained, legacy)
+    for k in range(lookup.LEGACY_LEVEL_COUNT + 1, len(lookup.LEVELS) + 1):
+        (legacy / f"lookup_l{k}.parquet").unlink()
+
+    # Mismatched bundle (3 lookup files + 6-level booster) must fail loudly.
+    with pytest.raises(ValueError, match="lookup levels"):
+        main([
+            "--workdir", str(tmp_path / "work_bad"), "--threads", "2", "--memory-limit", "1GB", "--nice", "0", "score",
+            "--bundle", str(legacy), "--gtfs-zip", str(world["gtfs_latest"]),
+            "--recent-daily", str(world["recent"]), "--weather-json", str(world["weather_forecast"]),
+            "--start", SCORE_START.isoformat(), "--days", "1", "--output", str(tmp_path / "bad.duckdb"),
+        ])  # fmt: skip
+
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(300, len(model.LEGACY_31_FEATURES))).astype(np.float32)
+    x[:, model.LEGACY_31_FEATURES.index("line_id")] = 0
+    booster = lgb.train(
+        {"objective": "regression", "num_leaves": 7, "min_data_in_leaf": 10, "verbose": -1, "seed": 1},
+        lgb.Dataset(x, rng.normal(size=300), categorical_feature=[model.LEGACY_31_FEATURES.index("line_id")]),
+        num_boost_round=2,
+    )
+    booster.save_model(str(legacy / "gbm.txt"))
+    meta = json.loads((legacy / "meta.json").read_text())
+    meta["features"] = list(model.LEGACY_31_FEATURES)
+    (legacy / "meta.json").write_text(json.dumps(meta))
+
+    output = tmp_path / "legacy_out.duckdb"
+    main([
+        "--workdir", str(tmp_path / "work_ok"), "--threads", "2", "--memory-limit", "1GB", "--nice", "0", "score",
+        "--bundle", str(legacy), "--gtfs-zip", str(world["gtfs_latest"]),
+        "--recent-daily", str(world["recent"]), "--weather-json", str(world["weather_forecast"]),
+        "--start", SCORE_START.isoformat(), "--days", "1", "--output", str(output), "--build-id", "legacy-ok",
+    ])  # fmt: skip
+    with duckdb.connect(str(output), read_only=True) as con:
+        assert one(con, "select count(*) from planner_stop")[0] > 0
 
 
 def test_expected_times_average_the_trip_start_each_boardable_stop_implies() -> None:

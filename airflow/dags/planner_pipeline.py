@@ -185,14 +185,24 @@ def weather_forecast_url(days: int) -> str:
 
 
 def promotable(meta: dict[str, Any]) -> tuple[bool, str]:
-    """A new bundle must beat the timetable and the lookup on its own held-out days."""
-    mae = meta.get("metrics", {}).get("segment_mae_s", {})
+    """A new bundle must beat the timetable and the lookup on held-out A->B rides."""
+    metrics = meta.get("metrics", {})
+    mae = metrics.get("ride_mae_s", {})
     model, lookup, timetable = mae.get("model"), mae.get("lookup"), mae.get("timetable")
     if None in (model, lookup, timetable):
-        return False, f"missing held-out metrics: {mae}"
+        return False, f"missing held-out ride metrics: {mae}"
+    seg = metrics.get("segment_mae_s", {})
+    seg_note = (
+        f" (segment MAE: timetable {seg.get('timetable')}, lookup {seg.get('lookup')}, model {seg.get('model')})"
+        if seg
+        else ""
+    )
     if not model < lookup < timetable:
-        return False, f"held-out segment error must improve: timetable {timetable}, lookup {lookup}, model {model}"
-    return True, f"held-out segment error: timetable {timetable}, lookup {lookup}, model {model}"
+        return (
+            False,
+            f"held-out ride error must improve: timetable {timetable}, lookup {lookup}, model {model}{seg_note}",
+        )
+    return True, f"held-out ride error: timetable {timetable}, lookup {lookup}, model {model}{seg_note}"
 
 
 def upload_bundle(bucket: storage.Bucket, local_dir: Path, version: str) -> None:

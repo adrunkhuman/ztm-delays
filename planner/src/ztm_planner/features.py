@@ -49,6 +49,7 @@ def add_features(con: duckdb.DuckDBPyConnection, source: str, target: str) -> No
             (case when h.service_date is not null or isodow(s.service_date) = 7 then 2
                   when isodow(s.service_date) = 6 then 1 else 0 end)::tinyint as daytype,
             (s.a_sched_sod // 3600)::smallint as hr,
+            (s.a_sched_sod // 1800)::smallint as half_hr,
             {hour_band_sql("(s.a_sched_sod // 3600)")} as hb,
             (least(greatest(s.sched_s, 0), 900) // 30)::smallint as sched_b,
             s.mode = 'tram' as is_tram,
