@@ -8,7 +8,7 @@ import duckdb
 import pytest
 
 from tests.test_queries import _create_line_smoke_db
-from ztm_frontend import queries
+from ztm_frontend import queries, route_patterns
 from ztm_frontend.app import create_app
 
 if TYPE_CHECKING:
@@ -232,7 +232,7 @@ def test_repeat_call_patterns_nest_under_their_route_family() -> None:
         _variant(1, 70, [("50", "Płowiecka", ["01"]), ("2008", "Wiatraczna", ["22"]), kolonia]),
     ]
 
-    columns = queries._route_columns(courses)  # noqa: SLF001
+    columns = route_patterns.route_columns(courses)
 
     assert [[(group["title"], group["title_note"]) for group in column] for column in columns] == [
         [("→ Rembertów - Kolonia", None), ("→ Rembertów - Kolonia", "from Płowiecka")],

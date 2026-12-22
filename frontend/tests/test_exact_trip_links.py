@@ -6,7 +6,8 @@ import duckdb
 import pytest
 
 from tests.test_queries import _create_line_smoke_db
-from ztm_frontend import queries
+from ztm_frontend import queries, windows
+from ztm_frontend import widgets as widget_builders
 from ztm_frontend.app import create_app
 
 
@@ -40,12 +41,11 @@ def test_grouped_widgets_keep_exact_run_identity(tmp_path: Path) -> None:
     outcomes = widgets["reliability"][0]["outcomes"]
     assert {(row["service_date"], row["trip_id"], row["vehicle_number"]) for row in outcomes} == expected
     summary = {**result["summary"], "stop_id": "7002"}
-    stop = queries._stop_widgets(  # noqa: SLF001
-        db_path,
+    stop = widget_builders.stop_widgets(
+        windows.make_scope(db_path, "2026-06-30", "month", mode="bus"),
         [],
         summary,
         [],
-        {"selected_date": "2026-06-30", "selected_mode": "bus", "selected_window": "month", "window_key": "2026-06"},
     )
     for rows in [widgets["worst"], stop["worst"]]:
         assert {(row["service_date"], row["trip_id"], row["vehicle_number"]) for row in rows} == expected

@@ -7,7 +7,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from ztm_frontend import queries
+from ztm_frontend import archive_sql, charts, queries, route_patterns, widgets, windows
 
 
 def test_get_lines_keeps_same_line_bus_and_tram_separate(tmp_path: Path) -> None:
@@ -91,7 +91,7 @@ def test_trip_stops_use_selected_trip_snapshot(tmp_path: Path) -> None:
             """
         )
 
-    rows = queries._trip_stops(db_path, "2026-06-30", "snapshot-b", "trip-1", "1001")  # noqa: SLF001
+    rows = archive_sql.trip_stops(db_path, "2026-06-30", "snapshot-b", "trip-1", "1001")
 
     assert [(row["stop_name"], row["delay_seconds"]) for row in rows] == [("Current stop", 120)]
 
@@ -118,14 +118,11 @@ def test_trip_landing_rows_are_paginated_before_traces_are_built(tmp_path: Path)
             """
         )
 
-    first_rows, first_page = queries._trip_landing_rows(  # noqa: SLF001
-        db_path, "2026-06-30", "bus", "worst", 1
-    )
-    third_rows, third_page = queries._trip_landing_rows(  # noqa: SLF001
-        db_path, "2026-06-30", "bus", "worst", 3
-    )
+    scope = windows.make_scope(db_path, "2026-06-30", mode="bus")
+    first_rows, first_page = archive_sql.trip_landing_rows(scope, "worst", 1)
+    third_rows, third_page = archive_sql.trip_landing_rows(scope, "worst", 3)
 
-    assert len(first_rows) == queries.LANDING_PAGE_SIZE
+    assert len(first_rows) == windows.LANDING_PAGE_SIZE
     assert first_rows[0]["trip_id"] == "trip-52"
     assert first_rows[-1]["trip_id"] == "trip-33"
     assert first_page == {"page": 1, "first_item": 1, "has_previous": False, "has_next": True}
@@ -136,11 +133,11 @@ def test_trip_landing_rows_are_paginated_before_traces_are_built(tmp_path: Path)
 def test_page_parameter_defaults_to_first_page() -> None:
     requested_page = 3
 
-    assert queries._selected_page(None) == 1  # noqa: SLF001
-    assert queries._selected_page("not-a-number") == 1  # noqa: SLF001
-    assert queries._selected_page("-4") == 1  # noqa: SLF001
-    assert queries._selected_page(str(requested_page)) == requested_page  # noqa: SLF001
-    assert queries._selected_page(str(2**128)) == queries.MAX_PAGE  # noqa: SLF001
+    assert windows.selected_page(None) == 1
+    assert windows.selected_page("not-a-number") == 1
+    assert windows.selected_page("-4") == 1
+    assert windows.selected_page(str(requested_page)) == requested_page
+    assert windows.selected_page(str(2**128)) == windows.MAX_PAGE
 
 
 def test_line_rail_groups_regular_replacement_and_night_lines() -> None:
@@ -153,7 +150,7 @@ def test_line_rail_groups_regular_replacement_and_night_lines() -> None:
         {"line": "Z-8"},
     ]
 
-    groups = queries._line_rail_groups(rows)  # noqa: SLF001
+    groups = route_patterns.line_rail_groups(rows)
 
     assert [[row["line"] for row in group] for group in groups] == [
         ["102", "733", "E-1"],
@@ -193,8 +190,8 @@ def test_ranked_entities_apply_limit_and_offset(tmp_path: Path) -> None:
             """
         )
 
-    rows = queries._ranked_entities(  # noqa: SLF001
-        db_path, "2026-06-30", "line", "median_delay_seconds", "bus", limit=3, offset=2
+    rows = archive_sql.ranked_entities(
+        windows.make_scope(db_path, "2026-06-30", mode="bus"), "line", "median_delay_seconds", limit=3, offset=2
     )
 
     assert [row["rank"] for row in rows] == [3, 4, 5]
@@ -233,8 +230,8 @@ def test_ranked_entity_limit_applies_per_mode(tmp_path: Path) -> None:
             """
         )
 
-    rows = queries._ranked_entities(  # noqa: SLF001
-        db_path, "2026-06-30", "line", "median_delay_seconds", limit=2
+    rows = archive_sql.ranked_entities(
+        windows.make_scope(db_path, "2026-06-30"), "line", "median_delay_seconds", limit=2
     )
 
     assert [(row["mode"], row["rank"]) for row in rows] == [
@@ -257,14 +254,15 @@ def test_selected_line_trip_rows_are_paginated(tmp_path: Path) -> None:
                 '1' as line,
                 'complete' as trip_quality,
                 'weekday' as schedule_day_type,
-                range + 1 as departure_rank,
-                'trip-' || lpad((range + 1)::varchar, 2, '0') as trip_id
+                timestamp '2026-06-30 06:00:00' + range * interval '1 minute' as scheduled_start_time,
+                'trip-' || lpad((range + 1)::varchar, 2, '0') as trip_id,
+                '1001' as vehicle_number
             from range(52)
             """
         )
 
-    rows, pagination = queries._selected_line_trip_rows(  # noqa: SLF001
-        db_path, "2026-06-30", "bus", "1", "departure_rank", 3
+    rows, pagination = archive_sql.selected_line_trip_rows(
+        windows.make_scope(db_path, "2026-06-30", mode="bus"), "1", "departure", 3
     )
 
     assert [row["trip_id"] for row in rows] == [f"trip-{number:02}" for number in range(41, 53)]
@@ -293,13 +291,10 @@ def test_weekday_trip_rows_use_matching_days_and_active_schedule_version(tmp_pat
             """
         )
 
-    rows, _ = queries._trip_landing_rows(  # noqa: SLF001
-        db_path,
-        "2026-07-15",
-        "bus",
+    rows, _ = archive_sql.trip_landing_rows(
+        windows.make_scope(db_path, "2026-07-15", "weekdays", mode="bus"),
         "worst",
         1,
-        "weekdays",
         {"source_start_date": date(2026, 6, 1), "source_end_date": date(2026, 7, 15)},
     )
 
@@ -324,14 +319,11 @@ def test_stop_line_rows_include_records_after_old_top_30_cap(tmp_path: Path) -> 
             """
         )
 
-    first_rows, first_page = queries._stop_line_rows(  # noqa: SLF001
-        db_path, "2026-06-30", "bus", "100101", 1
-    )
-    third_rows, third_page = queries._stop_line_rows(  # noqa: SLF001
-        db_path, "2026-06-30", "bus", "100101", 3
-    )
+    scope = windows.make_scope(db_path, "2026-06-30", mode="bus")
+    first_rows, first_page = archive_sql.stop_line_rows(scope, "100101", 1)
+    third_rows, third_page = archive_sql.stop_line_rows(scope, "100101", 3)
 
-    assert [row["display_rank"] for row in first_rows][-1] == queries.LANDING_PAGE_SIZE
+    assert [row["display_rank"] for row in first_rows][-1] == windows.LANDING_PAGE_SIZE
     assert first_page["has_next"] is True
     assert [row["display_rank"] for row in third_rows] == list(range(41, 53))
     assert third_page["has_next"] is False
@@ -358,25 +350,20 @@ def test_stop_auxiliary_rows_use_selected_window_and_anchor(tmp_path: Path) -> N
             """
         )
 
-    post_groups = queries._line_groups_by_post(  # noqa: SLF001
-        db_path, "2026-07", "2026-07-15", "bus", "1001", "month"
-    )
-    line_groups = queries._stop_group_line_groups(  # noqa: SLF001
-        db_path, "2026-07", "2026-07-15", "bus", "1001", "month"
-    )
+    scope = windows.make_scope(db_path, "2026-07-15", "month", mode="bus")
+    post_groups = archive_sql.line_groups_by_post(scope, "1001")
+    line_groups = archive_sql.stop_group_line_groups(scope, "1001")
 
     assert post_groups["100101"][0]["trip_headsign"] == "Current"
     assert line_groups[0]["destinations"][0]["trip_headsign"] == "Current"
 
 
 def test_page_result_supports_compact_picker_pages() -> None:
-    rows = [{"id": index} for index in range(queries.STOP_PICKER_PAGE_SIZE + 1)]
+    rows = [{"id": index} for index in range(windows.STOP_PICKER_PAGE_SIZE + 1)]
 
-    page_rows, pagination = queries._page_result(  # noqa: SLF001
-        rows, 2, page_size=queries.STOP_PICKER_PAGE_SIZE
-    )
+    page_rows, pagination = windows.page_result(rows, 2, page_size=windows.STOP_PICKER_PAGE_SIZE)
 
-    assert len(page_rows) == queries.STOP_PICKER_PAGE_SIZE
+    assert len(page_rows) == windows.STOP_PICKER_PAGE_SIZE
     assert pagination == {"page": 2, "first_item": 13, "has_previous": True, "has_next": True}
 
 
@@ -396,7 +383,7 @@ def test_week_bars_cover_selected_calendar_week(tmp_path: Path) -> None:
             """
         )
 
-    bars = queries._week_bars(db_path, "line", "1", "bus", "2026-07-13")  # noqa: SLF001
+    bars = widgets.week_bars(db_path, "line", "1", "bus", "2026-07-13")
 
     assert [row["service_date"] for row in bars] == [
         "2026-07-13",
@@ -428,13 +415,8 @@ def test_weekday_comparison_excludes_weekend_service(tmp_path: Path) -> None:
             """
         )
 
-    bars = queries._comparison_bars(  # noqa: SLF001
-        db_path,
-        "line",
-        "1",
-        "bus",
-        "2026-07-13",
-        "weekdays",
+    bars = widgets.comparison_bars(
+        windows.make_scope(db_path, "2026-07-13", "weekdays", mode="bus"), "line", "1"
     )
 
     assert [row["delay"] for row in bars] == [20.0, 40.0, 60.0]
@@ -444,10 +426,8 @@ def test_window_context_describes_matching_service_dates(tmp_path: Path) -> None
     db_path = tmp_path / "ztm.duckdb"
     with duckdb.connect(str(db_path)):
         pass
-    context = queries._window_context(  # noqa: SLF001
-        db_path,
-        "weekend",
-        "2026-07-15",
+    context = windows.window_context(
+        windows.make_scope(db_path, "2026-07-15", "weekend"),
         {
             "source_start_date": date(2026, 1, 3),
             "source_end_date": date(2026, 7, 13),
@@ -647,8 +627,9 @@ def test_grouped_charts_keep_exact_daily_values(
     # Mode entities are already identified by entity_id; use the fixture's mode
     # predicate here to also verify mode isolation at every display grain.
     selected_mode = mode or "bus"
-    recent = queries._comparison_bars(db_path, entity_type, entity_id, selected_mode, "2026-07-31", window)  # noqa: SLF001
-    daily = queries._period_daily_bars(db_path, entity_type, entity_id, selected_mode, "2026-07-31", window)  # noqa: SLF001
+    scope = windows.make_scope(db_path, "2026-07-31", window, mode=selected_mode)
+    recent = widgets.comparison_bars(scope, entity_type, entity_id)
+    daily = widgets.period_daily_bars(scope, entity_type, entity_id)
     assert [row["delay"] for row in recent] == [*range(110, 20, -10), 0, -120, None]
     assert len(daily) == day_count
     assert [row["service_date"] for row in recent] == [row["service_date"] for row in daily[-12:]]
@@ -657,7 +638,7 @@ def test_grouped_charts_keep_exact_daily_values(
     max_bar_height = 45
     assert all(0 <= row["height"] <= max_bar_height for row in daily)
     assert sum(bool(row["label"]) for row in daily) < len(daily)
-    assert "median" in queries._comparison_label(window)  # noqa: SLF001
+    assert "median" in charts.comparison_label(window)
 
 
 @pytest.mark.parametrize(
@@ -673,12 +654,10 @@ def test_compact_period_labels(tmp_path: Path, window: str, label: str) -> None:
     db_path = tmp_path / "ztm.duckdb"
     with duckdb.connect(str(db_path)):
         pass
-    context = queries._window_context(  # noqa: SLF001
-        db_path,
-        window,
-        "2026-09-07",
+    context = windows.window_context(
+        windows.make_scope(db_path, "2026-09-07", window),
         {"source_start_date": date(2026, 6, 29), "source_end_date": date(2026, 9, 7), "source_day_count": 49},
     )
     assert context["label"] == label
     if window != "day":
-        assert queries._comparison_label(window) == "median by day"  # noqa: SLF001
+        assert charts.comparison_label(window) == "median by day"
