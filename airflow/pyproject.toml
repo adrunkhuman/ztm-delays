@@ -18,8 +18,7 @@ convention = "google"
 "dags/dag_gtfs_poll.py" = ["S608"]
 # The GPS daily DAG queries GTFS metadata using module-level BigQuery table constants, not user input.
 "dags/dag_daily_gps.py" = ["S608"]
-# Serving export SQL queries use fixed mart table/column allowlists and validated dates, not user input.
-"dags/serving_export_extract.py" = ["S608"]
+# Serving export DuckDB DDL/counts use fixed mart table/column allowlists and quoted paths, not user input.
 "dags/serving_export_publish.py" = ["S608"]
 # Validation configuration is passed explicitly to an isolated process boundary.
 "dags/serving_export_validator.py" = ["PLR0917"]

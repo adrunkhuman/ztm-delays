@@ -198,7 +198,7 @@ def start_parquet_export(
         as select {", ".join(columns)}
         from `{source_table}`
         {partition_filter}
-    """
+    """  # noqa: S608 - columns, table, and partition_date come from fixed allowlists and regex validation
     return client.query(query, job_id=job_id, location=BIGQUERY_LOCATION)
 
 
