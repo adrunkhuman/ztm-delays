@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-# ruff: noqa: S608
 from typing import TYPE_CHECKING, Any
 
 from ztm_frontend.charts import attach_shape, trip_trace
@@ -19,11 +18,11 @@ from ztm_frontend.windows import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-
-def window_filter(alias: str = "") -> str:
-    """Return the SQL predicate for a window scope, optionally prefixed with a table alias."""
-    prefix = f"{alias}." if alias else ""
-    return f"{prefix}window_type = ? and {prefix}window_key = ? and {prefix}source_end_date = cast(? as date)"
+_LINE_TRIP_ORDER_BY = {
+    "departure": "service_date desc, scheduled_start_time, trip_id, vehicle_number",
+    "delay": "end_delay_seconds desc, service_date desc, scheduled_start_time",
+    "erratic": "erratic_score desc, service_date desc, scheduled_start_time",
+}
 
 
 def schedule_day_filter(window_type: str) -> str:
@@ -45,7 +44,7 @@ def active_schedule_version_filter(window_type: str, schedule_version_column: st
         where active_version.schedule_version_id = {schedule_version_column}
           and cast(? as date) between active_version.valid_from_date
               and coalesce(active_version.valid_to_date, date '9999-12-31')
-    )"""
+    )"""  # noqa: S608 - column name comes from internal callers
 
 
 def export_metadata_row(db_path: Path) -> dict[str, Any]:
@@ -67,7 +66,12 @@ def mode_stats(scope: WindowScope) -> list[dict[str, Any]]:
     """Fetch mode-level summary rows for ``scope``."""
     return fetch_all(
         scope.db_path,
-        f"select * from mart_mode_window_summary where {window_filter()} order by mode",
+        """
+        select *
+        from mart_mode_window_summary
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+        order by mode
+        """,
         scope.window_params,
     )
 
@@ -98,9 +102,7 @@ def ranked_entities(
     ]
     if limit is not None:
         params.extend((offset, offset + limit))
-    return fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select summaries.*, rankings.rank, rankings.n_entities, rankings.value as ranking_value
         from mart_entity_rankings as rankings
         inner join {summary_table} as summaries
@@ -111,24 +113,28 @@ def ranked_entities(
             and summaries.universe_type = 'zone1_public'
         where rankings.entity_type = ?
           and rankings.metric = ?
-          and {window_filter("rankings")}
-          and {window_filter("summaries")}
+          and rankings.window_type = ?
+          and rankings.window_key = ?
+          and rankings.source_end_date = cast(? as date)
+          and summaries.window_type = ?
+          and summaries.window_key = ?
+          and summaries.source_end_date = cast(? as date)
           and (? is null or rankings.mode = ?)
         {limit_sql}
         order by rankings.mode, rankings.rank
-        """,
-        params,
-    )
+        """  # noqa: S608 - identifiers come from fixed allowlists
+    return fetch_all(scope.db_path, query, params)
 
 
 def line_list(scope: WindowScope) -> list[dict[str, Any]]:
     """Fetch observed lines for the line picker."""
     return fetch_all(
         scope.db_path,
-        f"""
+        """
         select line, mode, route_short_name, trip_count, arrival_count
         from mart_line_window_summary
-        where {window_filter()} and mode = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and universe_type = 'all_observed'
         order by mode, try_cast(line as integer), line
         """,
         [*scope.window_params, scope.mode],
@@ -140,10 +146,10 @@ def line_landing_summary(scope: WindowScope) -> dict[str, Any]:
     return (
         fetch_one(
             scope.db_path,
-            f"""
+            """
             select line_count, arrival_count, median_delay_seconds, on_time_rate
             from mart_mode_window_summary
-            where {window_filter()} and mode = ?
+            where window_type = ? and window_key = ? and source_end_date = cast(? as date) and mode = ?
             limit 1
             """,
             [*scope.window_params, scope.mode],
@@ -168,10 +174,11 @@ def line_summary(scope: WindowScope, line: str) -> dict[str, Any] | None:
     """Fetch the window summary row for one line."""
     return fetch_one(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_line_window_summary
-        where {window_filter()} and mode = ? and line = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and line = ? and universe_type = 'all_observed'
         limit 1
         """,
         [*scope.window_params, scope.mode, line],
@@ -182,11 +189,12 @@ def line_courses(scope: WindowScope, line: str) -> list[dict[str, Any]]:
     """Fetch route courses for one line."""
     return fetch_all(
         scope.db_path,
-        f"""
+        """
         select direction_id, trip_headsign, route_pattern_id, pattern_status,
             origin_stop_name, destination_stop_name, stop_call_count, trip_count
         from mart_line_course_window
-        where {window_filter()} and mode = ? and line = ?
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and line = ?
         order by course_rank
         """,
         [*scope.window_params, scope.mode, line],
@@ -197,10 +205,11 @@ def line_course_stops(scope: WindowScope, line: str) -> list[dict[str, Any]]:
     """Fetch ordered stop statistics across route courses for one line."""
     return fetch_all(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_line_course_stop_window
-        where {window_filter()} and mode = ? and line = ?
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and line = ?
         order by direction_id, trip_headsign, route_pattern_id, call_position
         """,
         [*scope.window_params, scope.mode, line],
@@ -232,10 +241,10 @@ def stop_landing_summary(scope: WindowScope) -> dict[str, Any]:
     return (
         fetch_one(
             scope.db_path,
-            f"""
+            """
             select stop_group_count, arrival_count, median_delay_seconds, on_time_rate
             from mart_mode_window_summary
-            where {window_filter()} and mode = ?
+            where window_type = ? and window_key = ? and source_end_date = cast(? as date) and mode = ?
             limit 1
             """,
             [*scope.window_params, scope.mode],
@@ -262,10 +271,11 @@ def stop_group_summary(scope: WindowScope, stop_group_id: str) -> dict[str, Any]
     """Fetch the window summary row for a stop group."""
     return fetch_one(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_stop_group_window_summary
-        where {window_filter()} and mode = ? and stop_group_id = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and stop_group_id = ? and universe_type = 'all_observed'
         limit 1
         """,
         [*scope.window_params, scope.mode, stop_group_id],
@@ -276,10 +286,11 @@ def stop_posts(scope: WindowScope, stop_group_id: str) -> list[dict[str, Any]]:
     """Fetch all stop-post summary rows for a stop group."""
     return fetch_all(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_stop_post_window_summary
-        where {window_filter()} and mode = ? and stop_group_id = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and stop_group_id = ? and universe_type = 'all_observed'
         order by stop_id
         """,
         [*scope.window_params, scope.mode, stop_group_id],
@@ -290,10 +301,11 @@ def stop_post_summary(scope: WindowScope, stop_id: str) -> dict[str, Any] | None
     """Fetch the window summary row for one stop post."""
     return fetch_one(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_stop_post_window_summary
-        where {window_filter()} and mode = ? and stop_id = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and stop_id = ? and universe_type = 'all_observed'
         limit 1
         """,
         [*scope.window_params, scope.mode, stop_id],
@@ -306,10 +318,11 @@ def stop_line_rows(
     """Fetch paginated per-line summary rows for a stop post."""
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select *
         from mart_stop_line_window_summary
-        where {window_filter()} and mode = ? and entity_type = 'stop_post' and entity_id = ?
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and entity_type = 'stop_post' and entity_id = ?
         order by display_rank
         limit ? offset ?
         """,
@@ -322,10 +335,11 @@ def line_groups_by_post(scope: WindowScope, stop_group_id: str) -> dict[str, lis
     """Fetch destination line groups keyed by stop post id."""
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select stop_id, trip_headsign, lines
         from mart_stop_post_line_group_window
-        where {window_filter()} and mode = ? and stop_group_id = ?
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and stop_group_id = ?
         order by stop_id, display_rank
         """,
         [*scope.window_params, scope.mode, stop_group_id],
@@ -342,10 +356,11 @@ def stop_group_line_groups(scope: WindowScope, stop_group_id: str) -> list[dict[
     """Fetch line-grouped destination posts for a stop group."""
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select line, mode, route_short_name, trip_headsign, posts
         from mart_stop_group_line_group_window
-        where {window_filter()} and mode = ? and stop_group_id = ?
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and stop_group_id = ?
         order by line_display_rank, destination_display_rank
         """,
         [*scope.window_params, scope.mode, stop_group_id],
@@ -384,27 +399,25 @@ def _complete_trip_params(scope: WindowScope, summary: dict[str, Any]) -> list[A
 
 def schedule_line_list(scope: WindowScope, summary: dict[str, Any]) -> list[dict[str, Any]]:
     """Fetch lines with complete trips within the schedule window."""
-    return fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select line, mode, any_value(route_short_name) as route_short_name, count(*) as trip_count
         from mart_trip_daily
         where {_complete_trip_where(scope.window_type)}
         group by line, mode
         order by try_cast(line as integer), line
-        """,
-        _complete_trip_params(scope, summary),
-    )
+        """  # noqa: S608 - filter fragments come from fixed allowlists
+    return fetch_all(scope.db_path, query, _complete_trip_params(scope, summary))
 
 
 def line_scope_summary(scope: WindowScope, line: str) -> dict[str, Any] | None:
     """Fetch source date bounds for one line in the schedule view."""
     return fetch_one(
         scope.db_path,
-        f"""
+        """
         select source_start_date, source_end_date, source_day_count
         from mart_line_window_summary
-        where {window_filter()} and mode = ? and line = ? and universe_type = 'all_observed'
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
+          and mode = ? and line = ? and universe_type = 'all_observed'
         limit 1
         """,
         [*scope.window_params, scope.mode, line],
@@ -413,21 +426,15 @@ def line_scope_summary(scope: WindowScope, line: str) -> dict[str, Any] | None:
 
 def trip_landing_summary(scope: WindowScope, summary: dict[str, Any]) -> dict[str, Any]:
     """Fetch aggregate trip metrics for the trip landing page."""
-    return (
-        fetch_one(
-            scope.db_path,
-            f"""
+    query = f"""
             select
                 count(*) as trip_count,
                 avg(case when end_delay_seconds > -60 and end_delay_seconds < 180 then 1.0 else 0.0 end) as on_time_rate,
                 median(end_delay_seconds) as median_delay_seconds
             from mart_trip_daily
             where {_complete_trip_where(scope.window_type)}
-            """,
-            _complete_trip_params(scope, summary),
-        )
-        or {}
-    )
+            """  # noqa: S608 - filter fragments come from fixed allowlists
+    return fetch_one(scope.db_path, query, _complete_trip_params(scope, summary)) or {}
 
 
 def trip_landing_rows(
@@ -442,15 +449,16 @@ def trip_landing_rows(
         "best": "abs(end_delay_seconds), service_date desc, scheduled_start_time",
         "erratic": "erratic_score desc, end_delay_seconds desc, service_date desc",
     }[selected_rank]
-    rows = fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select *
         from mart_trip_daily
         where {_complete_trip_where(scope.window_type)}
         order by {order_by}
         limit ? offset ?
-        """,
+        """  # noqa: S608 - filter and order fragments come from fixed allowlists
+    rows = fetch_all(
+        scope.db_path,
+        query,
         [*_complete_trip_params(scope, summary or {}), LANDING_PAGE_SIZE + 1, (page - 1) * LANDING_PAGE_SIZE],
     )
     rows, pagination = page_result(rows, page)
@@ -463,20 +471,22 @@ def trip_landing_rows(
 def selected_line_trip_rows(
     scope: WindowScope,
     line: str,
-    order_by: str,
+    selected_sort: str,
     page: int,
     summary: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fetch paginated complete trips for a single line."""
-    rows = fetch_all(
-        scope.db_path,
-        f"""
+    order_by = _LINE_TRIP_ORDER_BY[selected_sort]
+    query = f"""
         select *
         from mart_trip_daily
         where {_complete_trip_where(scope.window_type)} and line = ?
         order by {order_by}
         limit ? offset ?
-        """,
+        """  # noqa: S608 - filter and order fragments come from fixed allowlists
+    rows = fetch_all(
+        scope.db_path,
+        query,
         [*_complete_trip_params(scope, summary or {}), line, LANDING_PAGE_SIZE + 1, (page - 1) * LANDING_PAGE_SIZE],
     )
     rows, pagination = page_result(rows, page)
@@ -494,17 +504,14 @@ def trip_groups(
     """Group visible trips under direction and headsign counts for a line."""
     if line is None:
         return []
-    groups = fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select direction_id, trip_headsign, count(*) as trip_count
         from mart_trip_daily
         where {_complete_trip_where(scope.window_type)} and line = ?
         group by direction_id, trip_headsign
         order by trip_count desc, direction_id, trip_headsign
-        """,
-        [*_complete_trip_params(scope, summary), line],
-    )
+        """  # noqa: S608 - filter fragments come from fixed allowlists
+    groups = fetch_all(scope.db_path, query, [*_complete_trip_params(scope, summary), line])
     trips_by_key: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for trip in trips:
         trips_by_key.setdefault((trip["direction_id"], trip["trip_headsign"]), []).append(trip)

@@ -254,14 +254,15 @@ def test_selected_line_trip_rows_are_paginated(tmp_path: Path) -> None:
                 '1' as line,
                 'complete' as trip_quality,
                 'weekday' as schedule_day_type,
-                range + 1 as departure_rank,
-                'trip-' || lpad((range + 1)::varchar, 2, '0') as trip_id
+                timestamp '2026-06-30 06:00:00' + range * interval '1 minute' as scheduled_start_time,
+                'trip-' || lpad((range + 1)::varchar, 2, '0') as trip_id,
+                '1001' as vehicle_number
             from range(52)
             """
         )
 
     rows, pagination = archive_sql.selected_line_trip_rows(
-        windows.make_scope(db_path, "2026-06-30", mode="bus"), "1", "departure_rank", 3
+        windows.make_scope(db_path, "2026-06-30", mode="bus"), "1", "departure", 3
     )
 
     assert [row["trip_id"] for row in rows] == [f"trip-{number:02}" for number in range(41, 53)]

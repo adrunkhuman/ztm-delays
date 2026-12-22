@@ -262,12 +262,7 @@ def get_schedule(  # noqa: PLR0913 - public route-param signature used by app.py
         trip_landing_summary = archive_sql.trip_landing_summary(scope, mode_summary)
         trip_landing_rows, pagination = archive_sql.trip_landing_rows(scope, rank, page, mode_summary)
     else:
-        order_by = {
-            "departure": "service_date desc, scheduled_start_time, trip_id, vehicle_number",
-            "delay": "end_delay_seconds desc, service_date desc, scheduled_start_time",
-            "erratic": "erratic_score desc, service_date desc, scheduled_start_time",
-        }[sort]
-        trips, pagination = archive_sql.selected_line_trip_rows(scope, selected_line, order_by, page, mode_summary)
+        trips, pagination = archive_sql.selected_line_trip_rows(scope, selected_line, sort, page, mode_summary)
         for trip in trips:
             trip["trace"] = trip_trace(trip.get("delay_profile") or [])
         if trips and not _trip_selected(trips, selected_trip_id, selected_vehicle):

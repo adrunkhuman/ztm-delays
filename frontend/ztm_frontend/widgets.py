@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-# ruff: noqa: S608
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
-from ztm_frontend.archive_sql import active_schedule_version_filter, schedule_day_filter, window_filter
+from ztm_frontend.archive_sql import active_schedule_version_filter, schedule_day_filter
 from ztm_frontend.charts import (
     attach_shape,
     comparison_label,
@@ -136,10 +135,10 @@ def hour_bars(scope: WindowScope, entity_type: str, entity_id: str | None) -> li
     """Fetch and shape per-hour median delay bars for an entity."""
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select local_hour, median_delay_seconds, has_min_sample
         from mart_hour_window_summary
-        where {window_filter()}
+        where window_type = ? and window_key = ? and source_end_date = cast(? as date)
           and entity_type = ?
           and entity_id = ?
           and (? is null or mode = ?)
@@ -183,13 +182,13 @@ def comparison_bars(scope: WindowScope, entity_type: str, entity_id: str | None)
         return []
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select service_date as bucket_date, median_delay_seconds as delay
         from mart_entity_window_daily_summary
         where entity_type = ?
           and entity_id = ?
           and (? is null or mode = ?)
-          and {window_filter()}
+          and window_type = ? and window_key = ? and source_end_date = cast(? as date)
         order by service_date desc
         limit 12
         """,
@@ -205,13 +204,13 @@ def period_daily_bars(scope: WindowScope, entity_type: str, entity_id: str | Non
         return []
     rows = fetch_all(
         scope.db_path,
-        f"""
+        """
         select service_date as bucket_date, median_delay_seconds as delay
         from mart_entity_window_daily_summary
         where entity_type = ?
           and entity_id = ?
           and (? is null or mode = ?)
-          and {window_filter()}
+          and window_type = ? and window_key = ? and source_end_date = cast(? as date)
         order by service_date
         """,
         [entity_type, entity_id, scope.mode, scope.mode, *scope.window_params],
@@ -239,9 +238,7 @@ def timeline(scope: WindowScope, entity_type: str, entity_id: str | None) -> lis
 
 def _line_worst_events(scope: WindowScope, line: str, summary: dict[str, Any]) -> list[dict[str, Any]]:
     scope_params = window_scope_params(summary, scope.selected_date)
-    return fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select
             case when ? = 'day' then time_label else strftime(service_date, '%d %b') || ' · ' || time_label end as time,
             service_date, trip_id, vehicle_number,
@@ -258,7 +255,10 @@ def _line_worst_events(scope: WindowScope, line: str, summary: dict[str, Any]) -
           and scope_id = ?
         order by delay_seconds desc, service_date desc, scheduled_arrival_time
         limit 6
-        """,
+        """  # noqa: S608 - filter fragments come from fixed allowlists
+    return fetch_all(
+        scope.db_path,
+        query,
         [
             scope.window_type,
             *scope_params,
@@ -271,9 +271,7 @@ def _line_worst_events(scope: WindowScope, line: str, summary: dict[str, Any]) -
 
 def _line_reliability_rows(scope: WindowScope, line: str, summary: dict[str, Any]) -> list[dict[str, Any]]:
     scope_params = window_scope_params(summary, scope.selected_date)
-    rows = fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select service_date, direction_id, trip_headsign, clean_count, partial_count, broken_count, outcomes
         from mart_line_reliability_daily
         where service_date between cast(? as date) and cast(? as date)
@@ -282,7 +280,10 @@ def _line_reliability_rows(scope: WindowScope, line: str, summary: dict[str, Any
           and mode = ?
           and line = ?
         order by service_date, display_rank
-        """,
+        """  # noqa: S608 - filter fragments come from fixed allowlists
+    rows = fetch_all(
+        scope.db_path,
+        query,
         [
             *scope_params,
             *active_schedule_version_params(scope.window_type, scope.selected_date),
@@ -299,9 +300,7 @@ def _stop_worst_events(
     scope: WindowScope, entity_type: str, entity_id: str | None, summary: dict[str, Any]
 ) -> list[dict[str, Any]]:
     scope_params = window_scope_params(summary, scope.selected_date)
-    return fetch_all(
-        scope.db_path,
-        f"""
+    query = f"""
         select
             case when ? = 'day' then time_label else strftime(service_date, '%d %b') || ' · ' || time_label end as time,
             line,
@@ -317,6 +316,9 @@ def _stop_worst_events(
           and scope_id = ?
         order by delay_seconds desc, service_date desc, scheduled_arrival_time
         limit 8
-        """,
+        """  # noqa: S608 - filter fragments come from fixed allowlists
+    return fetch_all(
+        scope.db_path,
+        query,
         [scope.window_type, *scope_params, scope.mode, entity_type, entity_id],
     )
