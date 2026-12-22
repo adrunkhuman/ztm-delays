@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ztm_matcher.gtfs import Snapshot, StopTime, Trip, load, select, shape_terminal_revisits
-from ztm_matcher.semantics import _is_technical_trip, duties, stop_semantics
+from ztm_matcher.semantics import _is_technical_trip, duties, iter_stop_semantics
 
 
 def _zip(path: Path, block: str = "block-a", *, include_zone_id: bool = True, handoff_stop_lat: str = "52.202") -> None:
@@ -61,14 +61,14 @@ def test_exact_block_handoff_is_technical_and_fallback_is_unknown(tmp_path: Path
     _zip(path)
     snapshot = load(path, "synthetic")
     duty_rows = duties(select(snapshot, date(2026, 1, 15)), snapshot)
-    rows = stop_semantics(duty_rows, snapshot)
+    rows = list(iter_stop_semantics(duty_rows, snapshot))
     assert (
         next(row for row in rows if row["trip_id"] == "two" and row["stop_sequence"] == 1)["stop_execution_class"]
         == "technical_prefix"
     )
     _zip(path, block="")
     snapshot = load(path, "synthetic")
-    fallback_rows = stop_semantics(duties(select(snapshot, date(2026, 1, 15)), snapshot), snapshot)
+    fallback_rows = list(iter_stop_semantics(duties(select(snapshot, date(2026, 1, 15)), snapshot), snapshot))
     boundary = next(row for row in fallback_rows if row["trip_id"] == "two" and row["stop_sequence"] == 1)
     assert boundary["stop_execution_class"] == "unknown"
     assert not boundary["is_passenger_stop"]
@@ -81,7 +81,7 @@ def test_same_group_terminal_handoff_is_not_limited_by_distance(tmp_path: Path) 
     duty_rows = duties(select(snapshot, date(2026, 1, 15)), snapshot)
 
     boundary = next(
-        row for row in stop_semantics(duty_rows, snapshot) if row["trip_id"] == "two" and row["stop_sequence"] == 1
+        row for row in iter_stop_semantics(duty_rows, snapshot) if row["trip_id"] == "two" and row["stop_sequence"] == 1
     )
     assert boundary["stop_execution_class"] == "technical_prefix"
 
@@ -102,7 +102,7 @@ def test_missing_stop_zone_is_retained_as_unknown_for_conservative_classificatio
     _zip(path, include_zone_id=False)
 
     snapshot = load(path, "synthetic")
-    rows = stop_semantics(duties(select(snapshot, date(2026, 1, 15)), snapshot), snapshot)
+    rows = list(iter_stop_semantics(duties(select(snapshot, date(2026, 1, 15)), snapshot), snapshot))
 
     assert snapshot.stops["200001"].zone_id is None
     assert snapshot.stops["200001"].effective_zone_id is None
@@ -122,7 +122,7 @@ def test_same_trip_ids_remain_distinct_across_service_dates(tmp_path: Path) -> N
         }
         for row in list(duty_rows)
     )
-    rows = stop_semantics(duty_rows, snapshot)
+    rows = list(iter_stop_semantics(duty_rows, snapshot))
     keys = {(row["service_date"], row["trip_id"], row["stop_sequence"]) for row in rows}
     assert len(keys) == len(rows)
     assert {row["service_date"] for row in rows} == {date(2026, 1, 14), date(2026, 1, 15)}

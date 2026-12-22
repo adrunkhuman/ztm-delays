@@ -11,7 +11,7 @@ from test_gtfs_semantics import _zip
 
 from ztm_matcher import gtfs
 from ztm_matcher.errors import MatcherError
-from ztm_matcher.semantics import duties, stop_semantics
+from ztm_matcher.semantics import duties, iter_stop_semantics
 
 
 def _feed(path: Path, day: date, schedules: list[tuple[str, str, str, str]]) -> None:
@@ -74,7 +74,9 @@ def test_dated_load_matches_full_selection_and_semantics(tmp_path: Path, day: da
     assert set(bounded.stop_times) == loaded
     assert sum(row["trip_id"] == "both" for row in expected) == 2
     assert bounded.stop_times == {key: full.stop_times[key] for key in bounded.stop_times}
-    assert stop_semantics(duties(expected, bounded), bounded) == stop_semantics(duties(expected, full), full)
+    assert list(iter_stop_semantics(duties(expected, bounded), bounded)) == list(
+        iter_stop_semantics(duties(expected, full), full)
+    )
 
 
 def test_cap_counts_only_materialized_rows_and_is_inclusive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

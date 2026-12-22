@@ -35,10 +35,24 @@ def test_calendar_matches_the_warehouse_rules() -> None:
     )  # Corpus Christi, Easter Monday, Christmas Eve (holiday from 2025)
     assert date(2025, 12, 24) in calendar.holidays(2025)
     assert date(2024, 12, 24) not in calendar.holidays(2024)
-    assert calendar.day_type(date(2026, 9, 26), holiday=False) == calendar.SATURDAY
-    assert calendar.day_type(date(2026, 9, 23), holiday=True) == calendar.SUNDAY_HOLIDAY
-    assert [calendar.time_band(h, weekday=True) for h in (2, 8, 12, 25)] == ["night", "peak", "other", "night"]
-    assert calendar.time_band(8, weekday=False) == "other"
+    con = duckdb.connect()
+    features.register_holidays(con, date(2026, 11, 1), date(2026, 11, 30))
+    con.execute(
+        """create table raw as select * from (values
+            (date '2026-11-10', 1::bigint, 'bus', '1', 0, '100101', '100201', 2, 1, false, false, 500., 28800, 60),
+            (date '2026-11-11', 2::bigint, 'bus', '1', 0, '100101', '100201', 2, 1, false, false, 500., 28800, 60),
+            (date '2026-11-14', 3::bigint, 'bus', '1', 0, '100101', '100201', 2, 1, false, false, 500., 28800, 60),
+            (date '2026-11-15', 4::bigint, 'bus', '1', 0, '100101', '100201', 2, 1, false, false, 500., 28800, 60)
+        ) t(service_date, trip_key, mode, line, direction_id, a_stop, b_stop, b_seq, pos, a_request, b_request, dist_m,
+            a_sched_sod, sched_s)"""
+    )
+    features.add_features(con, "raw", "seg")
+    assert con.execute("select service_date, is_holiday, daytype from seg order by service_date").fetchall() == [
+        (date(2026, 11, 10), False, 0),  # Tuesday
+        (date(2026, 11, 11), True, 2),  # Wednesday public holiday
+        (date(2026, 11, 14), False, 1),  # Saturday
+        (date(2026, 11, 15), False, 2),  # Sunday
+    ]
 
 
 def test_lookup_shrinks_sparse_cells_and_new_posts_inherit_their_group(tmp_path: Path) -> None:

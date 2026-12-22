@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar
 
+import duckdb
 import pytest
 
 DAGS = Path(__file__).resolve().parents[1] / "dags"
@@ -203,6 +204,26 @@ def test_queries_use_the_planner_settings() -> None:
     assert all(f"@{p}" in persistence for p in ("start", "cal_start", "end"))
     assert f"q[SAFE_OFFSET({round(settings.STOP_MISS_TARGET * 1000)})] AS low_s" in persistence
     assert "@cal_start" in queries.live_turnaround("p.d")
+
+
+def test_time_band_sql_classifies_night_weekday_peak_and_weekend() -> None:
+    queries = _load("planner_queries")
+    # BigQuery DAYOFWEEK is 1=Sunday..7=Saturday; translate only that expression to DuckDB isodow.
+    band_sql = queries._time_band("c").replace(
+        "EXTRACT(DAYOFWEEK FROM c.service_date)", "((isodow(c.service_date) % 7) + 1)"
+    )
+    con = duckdb.connect()
+    query = (
+        "WITH c(service_date, hr) AS (VALUES "  # noqa: S608
+        "(DATE '2026-09-23', 2), "
+        "(DATE '2026-09-23', 8), "
+        "(DATE '2026-09-23', 12), "
+        "(DATE '2026-09-23', 25), "
+        "(DATE '2026-09-26', 8)) "
+        f"SELECT {band_sql} FROM c"
+    )
+    rows = con.execute(query).fetchall()
+    assert [row[0] for row in rows] == ["night", "peak", "other", "night", "other"]
 
 
 def test_weather_urls_match_planner_fields_and_pad_archive_bounds() -> None:

@@ -60,38 +60,6 @@ def count_terminal_revisits(points: Iterable[tuple[float, float]], terminal_lat:
     )
 
 
-def terminal_courses(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Collapse one schedule/semantic join into one course with usable endpoints."""
-    grouped: dict[tuple[object, ...], list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        grouped[
-            (row["service_date"], row["processing_date"], row["gtfs_snapshot_id"], row["duty_chain_id"], row["trip_id"])
-        ].append(row)
-    courses = []
-    for key in sorted(grouped):
-        stops = sorted(grouped[key], key=lambda item: (item["stop_sequence"], item["stop_id"]))
-        base = {
-            name: stops[0][name]
-            for name in stops[0]
-            if name not in {"stop_sequence", "stop_id", "stop_lat", "stop_lon", "is_passenger_stop"}
-        }
-        settled = bool(stops[0]["are_passenger_boundaries_settled"])
-        endpoints = [row for row in stops if row["is_passenger_stop"]] if settled else stops
-        endpoints = [row for row in endpoints if row["stop_lat"] is not None and row["stop_lon"] is not None]
-        origin, destination = (endpoints[0], endpoints[-1]) if endpoints else (None, None)
-        courses.append(
-            {
-                **base,
-                "are_passenger_boundaries_settled": settled,
-                "origin_lat": origin["stop_lat"] if origin else None,
-                "origin_lon": origin["stop_lon"] if origin else None,
-                "destination_lat": destination["stop_lat"] if destination else None,
-                "destination_lon": destination["stop_lon"] if destination else None,
-            }
-        )
-    return courses
-
-
 def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Extract terminal episodes and complete or short traversals for one vehicle/course."""
     selected = [
