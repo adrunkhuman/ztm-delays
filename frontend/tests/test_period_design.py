@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 from flask import render_template
 
-from ztm_frontend import queries
+from ztm_frontend import charts, queries, route_patterns
 from ztm_frontend.app import create_app
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ def test_period_layout_renders_across_views(window: str, view: str, monkeypatch:
     monkeypatch.setattr(queries, "grouped_windows_available", lambda _path: True)
     app = create_app()
     count = 7 if window == "day" else 31 if window == "month" else 60
-    bars = queries._trend_bars(  # noqa: SLF001
+    bars = charts.trend_bars(
         [{"bucket_date": date(2026, 7, 31) - timedelta(days=count - i - 1), "delay": i - 2} for i in range(count)],
         "%d %b",
     )
@@ -33,7 +33,7 @@ def test_period_layout_renders_across_views(window: str, view: str, monkeypatch:
         "hours": [],
         "comparison": bars[-12:],
         "daily": bars,
-        "comparison_label": queries._comparison_label(window),  # noqa: SLF001
+        "comparison_label": charts.comparison_label(window),
         "timeline": [],
         "worst": [],
         "reliability": [],
@@ -121,7 +121,7 @@ def test_period_layout_renders_across_views(window: str, view: str, monkeypatch:
             "anchor": "2026-07-31",
         },
     }
-    context["route_columns"] = queries._route_columns(context["courses"])  # noqa: SLF001
+    context["route_columns"] = route_patterns.route_columns(context["courses"])
     template = {"line": "lines", "stop": "stops", "post": "stops", "runs": "schedule"}.get(view, view)
     path = {"overview": "/", "line": "/lines/148", "stop": "/stops/1001", "post": "/stops/1001/02"}.get(
         view, f"/{template}/"
@@ -271,7 +271,7 @@ def test_period_arrows_only_link_available_anchors(previous: str | None, followi
 
 def test_recent_chart_labels_leave_space_before_final_date() -> None:
     rows = [{"bucket_date": date(2026, 8, 1) + timedelta(days=i), "delay": i} for i in range(12)]
-    bars = queries._trend_bars(rows, "%d %b")  # noqa: SLF001
+    bars = charts.trend_bars(rows, "%d %b")
     assert [i for i, bar in enumerate(bars) if bar["label"]] == [0, 3, 6, 11]
 
 
@@ -281,7 +281,7 @@ def test_daily_values_table_replaces_per_point_keyboard_stops() -> None:
         {"bucket_date": date(2026, 7, 31) - timedelta(days=i), "delay": None if i == 0 else i - 2}
         for i in reversed(range(point_count))
     ]
-    bars = queries._trend_bars(rows, "%d %b")  # noqa: SLF001
+    bars = charts.trend_bars(rows, "%d %b")
     app = create_app()
     with app.test_request_context():
         widgets: Any = app.jinja_env.get_template("_widgets.html").module

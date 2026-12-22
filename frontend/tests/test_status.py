@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from ztm_frontend import queries
+from ztm_frontend import archive_sql, queries
 from ztm_frontend.app import create_app
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ def test_footer_shows_last_export_time(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_partial_summary_requires_complete_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(queries, "get_export_metadata", lambda _: {})
     monkeypatch.setattr(
-        queries,
+        archive_sql,
         "fetch_all",
         lambda _, sql: (
             [{"mode": "bus", "first_date": "2026-07-12", "last_date": "2026-07-13", "day_count": 2}]
