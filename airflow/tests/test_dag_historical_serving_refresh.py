@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from jinja2 import Template
 
-from .test_dag_daily_gps import FakeOperator
+from .stubs import FakeOperator
 from .test_dag_daily_gps import _load_dag_module as _load_daily_dag
 
 

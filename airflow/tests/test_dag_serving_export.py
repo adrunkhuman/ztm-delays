@@ -8,20 +8,59 @@ import sys
 import time
 import types
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+try:
+    from .stubs import (
+        Conflict,
+        FakeAssetEvent,
+        FakeDagRun,
+        FakePartitionedAssetTimetable,
+        load_dags_module,
+    )
+except ImportError:
+    _TESTS_DIR = str(Path(__file__).parent)
+    if _TESTS_DIR not in sys.path:
+        sys.path.insert(0, _TESTS_DIR)
+    from stubs import (  # type: ignore[import-not-found,no-redef]
+        Conflict,
+        FakeAssetEvent,
+        FakeDagRun,
+        FakePartitionedAssetTimetable,
+        load_dags_module,
+    )
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+SERVING_EXPORT_MODULES = (
+    "serving_export_config",
+    "serving_export_metadata",
+    "serving_export_extract",
+    "serving_export_local_cache",
+    "serving_export_publish",
+    "dag_serving_export",
+)
+
+
+@dataclass(frozen=True)
+class ServingExportModules:
+    dag: types.ModuleType
+    config: types.ModuleType
+    metadata: types.ModuleType
+    extract: types.ModuleType
+    local_cache: types.ModuleType
+    publish: types.ModuleType
+
 
 def test_mart_table_list_exports_frontend_source_tables() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    assert set(dag.MART_TABLES) == {
+    assert set(mods.config.MART_TABLES) == {
         "dim_serving_date",
         "dim_serving_window_date",
         "dim_schedule_version",
@@ -54,29 +93,31 @@ def test_mart_table_list_exports_frontend_source_tables() -> None:
 
 
 def test_serving_table_groups_partition_export_contract() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    assert set(dag.GLOBAL_EXPORT_TABLES) == {
+    assert set(mods.config.GLOBAL_EXPORT_TABLES) == {
         "dim_schedule_version",
         "dim_serving_date",
         "dim_stop_group_current",
         "dim_stop_post_current",
         "mart_pipeline_status_recent_summary",
     }
-    assert set(dag.SHARDED_EXPORT_TABLES) == set(dag.MART_TABLES) - set(dag.GLOBAL_EXPORT_TABLES)
-    assert set(dag.SHARDED_EXPORT_TABLES.values()) == {"service_date", "source_end_date"}
+    assert set(mods.config.SHARDED_EXPORT_TABLES) == set(mods.config.MART_TABLES) - set(
+        mods.config.GLOBAL_EXPORT_TABLES
+    )
+    assert set(mods.config.SHARDED_EXPORT_TABLES.values()) == {"service_date", "source_end_date"}
     expected_sharded_tables = {
         table_name: date_column
-        for table_name, date_column in dag.DATE_RANGE_SQL_BY_TABLE.items()
+        for table_name, date_column in mods.config.DATE_RANGE_SQL_BY_TABLE.items()
         if table_name != "dim_serving_date"
     }
-    assert expected_sharded_tables == dag.SHARDED_EXPORT_TABLES
+    assert expected_sharded_tables == mods.config.SHARDED_EXPORT_TABLES
 
 
 def test_export_config_uses_safe_defaults() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config({"dag_run": FakeDagRun({})}, datetime(2026, 7, 2, 12, 30, tzinfo=UTC))
+    config = mods.config.export_config({"dag_run": FakeDagRun({})}, datetime(2026, 7, 2, 12, 30, tzinfo=UTC))
 
     assert config.export_id == "20260702T123000Z"
     assert config.output_dir == Path("/opt/airflow/serving")
@@ -98,13 +139,13 @@ def test_export_config_uses_safe_defaults() -> None:
 
 
 def test_export_config_uses_gps_models_asset_changed_partition_dates() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config(
+    config = mods.config.export_config(
         {
             "dag_run": FakeDagRun({}),
             "triggering_asset_events": {
-                dag.GPS_MODELS_DATE_ASSET: [
+                mods.config.GPS_MODELS_DATE_ASSET: [
                     FakeAssetEvent(
                         {
                             "processing_date": "2026-07-08",
@@ -121,12 +162,14 @@ def test_export_config_uses_gps_models_asset_changed_partition_dates() -> None:
 
 
 def test_export_config_falls_back_to_asset_processing_date() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config(
+    config = mods.config.export_config(
         {
             "dag_run": FakeDagRun({}),
-            "triggering_asset_events": {dag.GPS_MODELS_DATE_ASSET: [FakeAssetEvent({"processing_date": "2026-07-08"})]},
+            "triggering_asset_events": {
+                mods.config.GPS_MODELS_DATE_ASSET: [FakeAssetEvent({"processing_date": "2026-07-08"})]
+            },
         }
     )
 
@@ -134,13 +177,13 @@ def test_export_config_falls_back_to_asset_processing_date() -> None:
 
 
 def test_export_config_combines_coalesced_asset_events() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config(
+    config = mods.config.export_config(
         {
             "dag_run": FakeDagRun({}),
             "triggering_asset_events": {
-                dag.GPS_MODELS_DATE_ASSET: [
+                mods.config.GPS_MODELS_DATE_ASSET: [
                     FakeAssetEvent({"processing_date": "2026-07-07"}),
                     FakeAssetEvent(
                         {
@@ -157,9 +200,9 @@ def test_export_config_combines_coalesced_asset_events() -> None:
 
 
 def test_export_config_accepts_legacy_changed_partition_date() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config({"dag_run": FakeDagRun({"changed_partition_date": "2026-07-08"})})
+    config = mods.config.export_config({"dag_run": FakeDagRun({"changed_partition_date": "2026-07-08"})})
 
     assert config.changed_partition_dates == ("2026-07-08",)
 
@@ -173,26 +216,26 @@ def test_export_config_accepts_legacy_changed_partition_date() -> None:
     ],
 )
 def test_export_config_rejects_invalid_changed_partition_dates(conf: dict[str, object]) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
     with pytest.raises((TypeError, ValueError)):
-        dag._export_config({"dag_run": FakeDagRun(conf)})
+        mods.config.export_config({"dag_run": FakeDagRun(conf)})
 
 
 def test_export_config_uses_shared_max_bytes_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SERVING_EXPORT_MAX_BYTES", "777")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config({"dag_run": FakeDagRun({})})
+    config = mods.config.export_config({"dag_run": FakeDagRun({})})
 
     assert config.max_source_bytes == 777
     assert config.max_duckdb_bytes == 777
 
 
 def test_export_config_accepts_manual_overrides(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    config = dag._export_config(
+    config = mods.config.export_config(
         {
             "dag_run": FakeDagRun(
                 {
@@ -253,43 +296,52 @@ def test_export_config_accepts_manual_overrides(tmp_path: Path) -> None:
     ],
 )
 def test_export_config_rejects_unsafe_manual_overrides(key: str, value: object, error: type[Exception]) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
     with pytest.raises(error):
-        dag._export_config({"dag_run": FakeDagRun({key: value})})
+        mods.config.export_config({"dag_run": FakeDagRun({key: value})})
 
 
 def test_validate_source_stats_requires_every_mart() -> None:
-    dag = _load_dag_module()
-    stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=1) for table_name in dag.MART_TABLES[:-1]]
+    mods = _load_serving_modules()
+    stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=1)
+        for table_name in mods.config.MART_TABLES[:-1]
+    ]
 
     with pytest.raises(RuntimeError, match="Missing mart tables"):
-        dag._validate_source_stats(stats, 1000)
+        mods.extract.validate_source_stats(stats, 1000)
 
 
 def test_validate_source_stats_enforces_size_guardrail() -> None:
-    dag = _load_dag_module()
-    stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=10) for table_name in dag.MART_TABLES]
+    mods = _load_serving_modules()
+    stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=10)
+        for table_name in mods.config.MART_TABLES
+    ]
 
     with pytest.raises(RuntimeError, match="exceeds configured limit"):
-        dag._validate_source_stats(stats, 50)
+        mods.extract.validate_source_stats(stats, 50)
 
 
 def test_validate_source_stats_can_skip_monolithic_size_guardrail() -> None:
-    dag = _load_dag_module()
-    stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=10) for table_name in dag.MART_TABLES]
+    mods = _load_serving_modules()
+    stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=10)
+        for table_name in mods.config.MART_TABLES
+    ]
 
-    dag._validate_source_stats(stats, None)
+    mods.extract.validate_source_stats(stats, None)
 
 
 def test_source_table_stats_merges_date_ranges() -> None:
-    dag = _load_dag_module()
-    client = FakeStatsBigQueryClient(dag)
+    mods = _load_serving_modules()
+    client = FakeStatsBigQueryClient()
 
-    stats = dag._source_table_stats(client)
+    stats = mods.extract.source_table_stats(client)
 
     by_table = {stat.table_name: stat for stat in stats}
-    assert len(stats) == len(dag.MART_TABLES)
+    assert len(stats) == len(mods.config.MART_TABLES)
     assert by_table["mart_trip_daily"].row_count == 10
     assert by_table["mart_trip_daily"].size_bytes == 100
     assert by_table["mart_trip_daily"].min_date == "2026-06-27"
@@ -298,33 +350,33 @@ def test_source_table_stats_merges_date_ranges() -> None:
     assert by_table["dim_serving_date"].min_date is None
     assert by_table["dim_serving_date"].max_date is None
     assert by_table["dim_serving_date"].date_count is None
-    assert client.table_refs == [f"ztm-data.ztm_marts.{table_name}" for table_name in dag.MART_TABLES]
+    assert client.table_refs == [f"ztm-data.ztm_marts.{table_name}" for table_name in mods.config.MART_TABLES]
     assert client.queries == []
     assert client.partition_table_refs == [
         f"ztm-data.ztm_marts.{table_name}"
-        for table_name in dag.DATE_RANGE_SQL_BY_TABLE
-        if table_name in dag.MART_TABLES and table_name != "dim_serving_date"
+        for table_name in mods.config.DATE_RANGE_SQL_BY_TABLE
+        if table_name in mods.config.MART_TABLES and table_name != "dim_serving_date"
     ]
 
 
 def test_table_partition_dates_ignores_non_date_partitions() -> None:
-    dag = _load_dag_module()
-    client = FakeStatsBigQueryClient(dag)
+    mods = _load_serving_modules()
+    client = FakeStatsBigQueryClient()
 
-    assert dag._table_partition_dates(client, "mart_trip_daily") == [
-        dag.date(2026, 6, 27),
-        dag.date(2026, 6, 28),
-        dag.date(2026, 6, 29),
-        dag.date(2026, 6, 30),
-        dag.date(2026, 7, 1),
-        dag.date(2026, 7, 2),
+    assert mods.extract.table_partition_dates(client, "mart_trip_daily") == [
+        date(2026, 6, 27),
+        date(2026, 6, 28),
+        date(2026, 6, 29),
+        date(2026, 6, 30),
+        date(2026, 7, 1),
+        date(2026, 7, 2),
     ]
 
 
 def test_extract_mart_to_gcs_uses_parquet_extract_contract() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient()
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -335,23 +387,23 @@ def test_extract_mart_to_gcs_uses_parquet_extract_contract() -> None:
         cleanup_gcs_staging=False,
     )
 
-    dag._extract_mart_to_gcs(client, config, "mart_trip_daily")
+    mods.extract.extract_mart_to_gcs(client, config, "mart_trip_daily")
 
     assert client.extract_call is not None
     assert client.extract_call.source_table == "ztm-data.ztm_marts.mart_trip_daily"
     assert client.extract_call.destination_uri == "gs://bucket/prefix/export_id=export-1/mart_trip_daily/part-*.parquet"
     assert client.extract_call.job_id == "serving_export_export_1_mart_trip_daily"
-    assert client.extract_call.location == dag.BIGQUERY_LOCATION
-    assert client.extract_call.job_config.destination_format == dag.bigquery.DestinationFormat.PARQUET
-    assert client.extract_call.job_config.compression == dag.bigquery.Compression.ZSTD
+    assert client.extract_call.location == mods.extract.BIGQUERY_LOCATION
+    assert client.extract_call.job_config.destination_format == mods.extract.bigquery.DestinationFormat.PARQUET
+    assert client.extract_call.job_config.compression == mods.extract.bigquery.Compression.ZSTD
     assert client.extract_call.job.result_called is True
 
 
 def test_column_subset_partition_export_uses_zstd_export_query() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient()
 
-    dag._start_parquet_export(
+    mods.extract.start_parquet_export(
         client,
         "fct_expected_stop_event",
         "gs://bucket/staging/part-*.parquet",
@@ -364,16 +416,16 @@ def test_column_subset_partition_export_uses_zstd_export_query() -> None:
     query = " ".join(client.query_call.query.split())
     assert "uri = 'gs://bucket/staging/part-*.parquet'" in query
     assert "format = 'PARQUET', compression = 'ZSTD', overwrite = true" in query
-    assert f"select {', '.join(dag.EXPORT_COLUMNS_BY_TABLE['fct_expected_stop_event'])} from" in query
+    assert f"select {', '.join(mods.config.EXPORT_COLUMNS_BY_TABLE['fct_expected_stop_event'])} from" in query
     assert query.endswith("from `ztm-data.ztm_marts.fct_expected_stop_event` where service_date = date '2026-07-02'")
-    assert (client.query_call.job_id, client.query_call.location) == ("job-1", dag.BIGQUERY_LOCATION)
+    assert (client.query_call.job_id, client.query_call.location) == ("job-1", mods.extract.BIGQUERY_LOCATION)
 
 
 def test_column_subset_export_rejects_malformed_partition_date() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
     with pytest.raises(ValueError, match="Invalid partition date"):
-        dag._start_parquet_export(
+        mods.extract.start_parquet_export(
             FakeBigQueryClient(), "fct_expected_stop_event", "gs://b/p-*.parquet", "job", "x' or 1=1"
         )
 
@@ -382,9 +434,9 @@ def test_extract_partitioned_store_inputs_refreshes_only_changed_local_partition
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     config = replace(
-        _test_export_config(dag, tmp_path),
+        _test_export_config(mods.config, tmp_path),
         partitioned_store=True,
         changed_partition_dates=("2026-07-02",),
     )
@@ -394,42 +446,44 @@ def test_extract_partitioned_store_inputs_refreshes_only_changed_local_partition
     old_path = tmp_path / "old.parquet"
     new_path = tmp_path / "new.parquet"
 
-    monkeypatch.setattr(dag, "_extract_mart_to_gcs", lambda _client, _config, table: extracted_globals.append(table))
     monkeypatch.setattr(
-        dag,
-        "_download_mart_parquet",
+        mods.extract, "extract_mart_to_gcs", lambda _client, _config, table: extracted_globals.append(table)
+    )
+    monkeypatch.setattr(
+        mods.extract,
+        "download_mart_parquet",
         lambda _client, _config, table, _directory: [tmp_path / f"{table}.parquet"],
     )
     monkeypatch.setattr(
-        dag,
-        "_sync_partition_cache",
+        mods.extract,
+        "sync_partition_cache",
         lambda _bq, _storage, _config, table: synced_tables.append(table),
     )
     monkeypatch.setattr(
-        dag,
-        "_table_partition_dates",
-        lambda _client, _table: [dag.date(2026, 7, 1), dag.date(2026, 7, 2)],
+        mods.extract,
+        "table_partition_dates",
+        lambda _client, _table: [date(2026, 7, 1), date(2026, 7, 2)],
     )
-    monkeypatch.setattr(dag, "_active_local_partition_paths", lambda *_args: [old_path])
+    monkeypatch.setattr(mods.local_cache, "active_local_partition_paths", lambda *_args: [old_path])
 
     def replace_partition(_storage: object, _config: object, table: str, partition_date: str) -> list[Path]:
         replaced_partitions.append((table, partition_date))
         return [new_path]
 
-    monkeypatch.setattr(dag, "_replace_local_partition_cache", replace_partition)
+    monkeypatch.setattr(mods.local_cache, "replace_local_partition_cache", replace_partition)
 
-    paths = dag._extract_partitioned_store_inputs(object(), object(), config, tmp_path / "temp")
+    paths = mods.local_cache.extract_partitioned_store_inputs(object(), object(), config, tmp_path / "temp")
 
-    assert extracted_globals == list(dag.GLOBAL_EXPORT_TABLES)
-    assert synced_tables == list(dag.SHARDED_EXPORT_TABLES)
-    assert replaced_partitions == [(table, "2026-07-02") for table in dag.SHARDED_EXPORT_TABLES]
-    assert all(paths[table] == [old_path, new_path] for table in dag.SHARDED_EXPORT_TABLES)
+    assert extracted_globals == list(mods.config.GLOBAL_EXPORT_TABLES)
+    assert synced_tables == list(mods.config.SHARDED_EXPORT_TABLES)
+    assert replaced_partitions == [(table, "2026-07-02") for table in mods.config.SHARDED_EXPORT_TABLES]
+    assert all(paths[table] == [old_path, new_path] for table in mods.config.SHARDED_EXPORT_TABLES)
 
 
 def test_extract_mart_to_gcs_rejects_existing_job_after_conflict() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(raise_conflict=True)
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -441,13 +495,13 @@ def test_extract_mart_to_gcs_rejects_existing_job_after_conflict() -> None:
     )
 
     with pytest.raises(RuntimeError, match="job already exists"):
-        dag._extract_mart_to_gcs(client, config, "mart_trip_daily")
+        mods.extract.extract_mart_to_gcs(client, config, "mart_trip_daily")
 
     assert client.existing_job.result_called is False
 
 
 def test_sync_partition_cache_updates_changed_partitions() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(partition_ids=["20260701", "20260702"])
     storage_client = FakeStorageClient(
         [
@@ -460,7 +514,7 @@ def test_sync_partition_cache_updates_changed_partitions() -> None:
             ),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -472,7 +526,7 @@ def test_sync_partition_cache_updates_changed_partitions() -> None:
         changed_partition_dates=("2026-07-01", "2026-07-02"),
     )
 
-    dag._sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
+    mods.extract.sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
 
     assert client.query_call is None
     assert [call.source_table for call in client.extract_calls] == [
@@ -483,9 +537,9 @@ def test_sync_partition_cache_updates_changed_partitions() -> None:
         "gs://bucket/prefix/partition_staging/export_id=export-1/mart_entity_timeline_daily/"
         "service_date=2026-07-02/part-*.parquet"
     )
-    assert client.extract_calls[-1].job_config.destination_format == dag.bigquery.DestinationFormat.PARQUET
+    assert client.extract_calls[-1].job_config.destination_format == mods.extract.bigquery.DestinationFormat.PARQUET
     assert client.extract_calls[-1].job_id == "serving_export_partition_export_1_mart_entity_timeline_daily_2026_07_02"
-    assert client.extract_calls[-1].location == dag.BIGQUERY_LOCATION
+    assert client.extract_calls[-1].location == mods.extract.BIGQUERY_LOCATION
     assert all(call.job.result_called for call in client.extract_calls)
     assert storage_client.deleted_blob_names == [
         "prefix/partition_cache/mart_entity_timeline_daily/service_date=2026-07-02/old.parquet",
@@ -503,7 +557,7 @@ def test_sync_partition_cache_updates_changed_partitions() -> None:
 
 
 def test_sync_partition_cache_extracts_missing_partitions() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(partition_ids=["20260701", "20260702", "20260703"])
     storage_client = FakeStorageClient(
         [
@@ -516,7 +570,7 @@ def test_sync_partition_cache_extracts_missing_partitions() -> None:
             ),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -528,7 +582,7 @@ def test_sync_partition_cache_extracts_missing_partitions() -> None:
         changed_partition_dates=("2026-07-03",),
     )
 
-    dag._sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
+    mods.extract.sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
 
     assert client.partition_table_refs == ["ztm-data.ztm_marts.mart_entity_timeline_daily"]
     assert [call.source_table for call in client.extract_calls] == [
@@ -548,7 +602,7 @@ def test_sync_partition_cache_extracts_missing_partitions() -> None:
 
 
 def test_partitioned_sync_without_changed_dates_refreshes_all_partitions() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(partition_ids=["20260701", "20260702"])
     storage_client = FakeStorageClient(
         [
@@ -563,12 +617,12 @@ def test_partitioned_sync_without_changed_dates_refreshes_all_partitions() -> No
         ]
     )
     config = replace(
-        _test_export_config(dag, Path("export")),
+        _test_export_config(mods.config, Path("export")),
         partitioned_store=True,
         changed_partition_dates=(),
     )
 
-    dag._sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
+    mods.extract.sync_partition_cache(client, storage_client, config, "mart_entity_timeline_daily")
 
     assert [call.source_table for call in client.extract_calls] == [
         "ztm-data.ztm_marts.mart_entity_timeline_daily$20260701",
@@ -577,7 +631,7 @@ def test_partitioned_sync_without_changed_dates_refreshes_all_partitions() -> No
 
 
 def test_sync_partition_cache_skips_changed_dates_absent_from_source() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(partition_ids=["20260701"])
     storage_client = FakeStorageClient(
         [
@@ -585,7 +639,7 @@ def test_sync_partition_cache_skips_changed_dates_absent_from_source() -> None:
             FakeBlob("prefix/partition_cache/fct_expected_stop_event/service_date=2026-07-01/part-000.parquet"),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -597,7 +651,7 @@ def test_sync_partition_cache_skips_changed_dates_absent_from_source() -> None:
         changed_partition_dates=("2026-06-30",),
     )
 
-    dag._sync_partition_cache(client, storage_client, config, "fct_expected_stop_event")
+    mods.extract.sync_partition_cache(client, storage_client, config, "fct_expected_stop_event")
 
     assert client.extract_calls == []
     assert storage_client.deleted_blob_names == [
@@ -606,7 +660,7 @@ def test_sync_partition_cache_skips_changed_dates_absent_from_source() -> None:
 
 
 def test_partition_cache_copy_failure_keeps_previous_generation_active(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     client = FakeBigQueryClient(partition_ids=["20260701"])
     storage_client = FakeStorageClient(
         [
@@ -620,7 +674,7 @@ def test_partition_cache_copy_failure_keeps_previous_generation_active(tmp_path:
             ),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=Path("export"),
         output_filename="ztm.duckdb",
@@ -633,18 +687,18 @@ def test_partition_cache_copy_failure_keeps_previous_generation_active(tmp_path:
     )
 
     with pytest.raises(RuntimeError, match="copy failed"):
-        dag._sync_partition_cache(client, storage_client, config, "fct_expected_stop_event")
+        mods.extract.sync_partition_cache(client, storage_client, config, "fct_expected_stop_event")
 
     assert storage_client.deleted_blob_names == []
-    assert dag._cached_partition_dates(storage_client, config, "fct_expected_stop_event", "service_date") == {
+    assert mods.extract.cached_partition_dates(storage_client, config, "fct_expected_stop_event", "service_date") == {
         "2026-07-01"
     }
-    paths = dag._download_partitioned_mart_parquet(storage_client, config, "fct_expected_stop_event", tmp_path)
+    paths = mods.extract.download_partitioned_mart_parquet(storage_client, config, "fct_expected_stop_event", tmp_path)
     assert [path.name for path in paths] == ["old.parquet"]
 
 
 def test_download_mart_parquet_downloads_only_parquet_files(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     storage_client = FakeStorageClient(
         [
             FakeBlob("prefix/export_id=export-1/mart_trip_daily/part-000.parquet"),
@@ -652,7 +706,7 @@ def test_download_mart_parquet_downloads_only_parquet_files(tmp_path: Path) -> N
             FakeBlob("prefix/export_id=export-1/mart_trip_daily/_SUCCESS"),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -663,7 +717,7 @@ def test_download_mart_parquet_downloads_only_parquet_files(tmp_path: Path) -> N
         cleanup_gcs_staging=False,
     )
 
-    paths = dag._download_mart_parquet(storage_client, config, "mart_trip_daily", tmp_path)
+    paths = mods.extract.download_mart_parquet(storage_client, config, "mart_trip_daily", tmp_path)
 
     assert [path.name for path in paths] == ["part-000.parquet"]
     assert paths[0].read_text(encoding="utf-8") == "downloaded"
@@ -672,11 +726,11 @@ def test_download_mart_parquet_downloads_only_parquet_files(tmp_path: Path) -> N
 
 
 def test_download_mart_parquet_resolves_listed_blobs_by_name(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     storage_client = FakeStorageClient(
         [FakeBlob("prefix/export_id=export-1/mart_trip_daily/part-000.parquet", fail_download=True)]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -687,7 +741,7 @@ def test_download_mart_parquet_resolves_listed_blobs_by_name(tmp_path: Path) -> 
         cleanup_gcs_staging=False,
     )
 
-    paths = dag._download_mart_parquet(storage_client, config, "mart_trip_daily", tmp_path)
+    paths = mods.extract.download_mart_parquet(storage_client, config, "mart_trip_daily", tmp_path)
 
     assert [path.name for path in paths] == ["part-000.parquet"]
     assert paths[0].read_text(encoding="utf-8") == "downloaded"
@@ -695,14 +749,14 @@ def test_download_mart_parquet_resolves_listed_blobs_by_name(tmp_path: Path) -> 
 
 
 def test_cleanup_gcs_staging_resolves_listed_blobs_by_name(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     storage_client = FakeStorageClient(
         [
             FakeBlob("prefix/export_id=export-1/mart_trip_daily/part-000.parquet", fail_delete=True),
             FakeBlob("prefix/export_id=export-1/mart_trip_daily/_SUCCESS", fail_delete=True),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -713,7 +767,7 @@ def test_cleanup_gcs_staging_resolves_listed_blobs_by_name(tmp_path: Path) -> No
         cleanup_gcs_staging=False,
     )
 
-    dag._cleanup_gcs_staging(storage_client, config)
+    mods.extract.cleanup_gcs_staging(storage_client, config)
 
     assert storage_client.list_prefixes == [
         "prefix/export_id=export-1/",
@@ -730,7 +784,7 @@ def test_cleanup_gcs_staging_resolves_listed_blobs_by_name(tmp_path: Path) -> No
 
 
 def test_cleanup_stale_gcs_staging_deletes_only_expired_temporary_objects(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     old = datetime(2026, 7, 1, tzinfo=UTC)
     cutoff = datetime(2026, 7, 2, tzinfo=UTC)
     recent = datetime(2026, 7, 4, tzinfo=UTC)
@@ -748,7 +802,7 @@ def test_cleanup_stale_gcs_staging_deletes_only_expired_temporary_objects(tmp_pa
             FakeBlob("prefix/partition_cache/mart/date=2026-07-01/part.parquet", updated=old, fail_delete=True),
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="current",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -760,13 +814,13 @@ def test_cleanup_stale_gcs_staging_deletes_only_expired_temporary_objects(tmp_pa
         staging_retention_days=3,
     )
 
-    result = dag._cleanup_stale_gcs_staging(
+    result = mods.extract.cleanup_stale_gcs_staging(
         storage_client,
         config,
         datetime(2026, 7, 5, tzinfo=UTC),
     )
 
-    assert result == dag.StagingCleanupResult(deleted_object_count=2, deleted_bytes=300)
+    assert result == mods.config.StagingCleanupResult(deleted_object_count=2, deleted_bytes=300)
     assert storage_client.list_prefixes == [
         "prefix/export_id=",
         "prefix/partition_staging/export_id=",
@@ -782,8 +836,8 @@ def test_cleanup_stale_gcs_staging_is_best_effort_after_publication(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    dag = _load_dag_module()
-    config = dag.ExportConfig(
+    mods = _load_serving_modules()
+    config = mods.config.ExportConfig(
         export_id="current",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -797,9 +851,9 @@ def test_cleanup_stale_gcs_staging_is_best_effort_after_publication(
     def fail_cleanup(*_args: object) -> None:
         raise RuntimeError("cleanup unavailable")
 
-    monkeypatch.setattr(dag, "_cleanup_stale_gcs_staging", fail_cleanup)
+    monkeypatch.setattr(mods.extract, "cleanup_stale_gcs_staging", fail_cleanup)
 
-    dag._cleanup_stale_gcs_staging_best_effort(
+    mods.extract.cleanup_stale_gcs_staging_best_effort(
         FakeStorageClient([]),
         config,
         datetime(2026, 7, 5, tzinfo=UTC),
@@ -813,8 +867,8 @@ def test_run_serving_export_keeps_published_result_when_current_cleanup_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    dag = _load_dag_module()
-    config = dag.ExportConfig(
+    mods = _load_serving_modules()
+    config = mods.config.ExportConfig(
         export_id="current",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -824,36 +878,36 @@ def test_run_serving_export_keeps_published_result_when_current_cleanup_fails(
         max_duckdb_bytes=1000,
         cleanup_gcs_staging=True,
     )
-    published = dag.ExportResult(
+    published = mods.config.ExportResult(
         export_id="current",
         duckdb_path=str(tmp_path / "ztm.duckdb"),
         metadata_path=str(tmp_path / "ztm.duckdb.meta.json"),
         duckdb_size_bytes=100,
         source_size_bytes=200,
         source_row_count=3,
-        exported_table_count=len(dag.MART_TABLES),
+        exported_table_count=len(mods.config.MART_TABLES),
     )
     stale_cleanup_called = []
 
-    monkeypatch.setattr(dag.bigquery, "Client", lambda **_kwargs: object())
-    monkeypatch.setattr(dag.storage, "Client", lambda **_kwargs: object())
-    monkeypatch.setattr(dag, "_poller_status", lambda *_args: None)
-    monkeypatch.setattr(dag, "_source_table_stats", lambda *_args: [])
-    monkeypatch.setattr(dag, "_validate_source_stats", lambda *_args: None)
-    monkeypatch.setattr(dag, "_extract_and_download_marts", lambda *_args: {})
-    monkeypatch.setattr(dag, "_publish_duckdb", lambda *_args: published)
+    monkeypatch.setattr(mods.publish.bigquery, "Client", lambda **_kwargs: object())
+    monkeypatch.setattr(mods.publish.storage, "Client", lambda **_kwargs: object())
+    monkeypatch.setattr(mods.metadata, "poller_status", lambda *_args: None)
+    monkeypatch.setattr(mods.extract, "source_table_stats", lambda *_args: [])
+    monkeypatch.setattr(mods.extract, "validate_source_stats", lambda *_args: None)
+    monkeypatch.setattr(mods.extract, "extract_and_download_marts", lambda *_args: {})
+    monkeypatch.setattr(mods.publish, "publish_duckdb", lambda *_args: published)
 
     def fail_current_cleanup(*_args: object) -> None:
         raise RuntimeError("cleanup unavailable")
 
-    monkeypatch.setattr(dag, "_cleanup_gcs_staging", fail_current_cleanup)
+    monkeypatch.setattr(mods.extract, "cleanup_gcs_staging", fail_current_cleanup)
     monkeypatch.setattr(
-        dag,
-        "_cleanup_stale_gcs_staging_best_effort",
+        mods.extract,
+        "cleanup_stale_gcs_staging_best_effort",
         lambda *_args: stale_cleanup_called.append(True),
     )
 
-    result = dag._run_serving_export(config)
+    result = mods.publish.run_serving_export(config)
 
     assert result is published
     assert stale_cleanup_called == [True]
@@ -861,7 +915,7 @@ def test_run_serving_export_keeps_published_result_when_current_cleanup_fails(
 
 
 def test_cleanup_stale_gcs_staging_uses_listed_generation_precondition(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     storage_client = FakeStorageClient(
         [
             FakeBlob(
@@ -872,7 +926,7 @@ def test_cleanup_stale_gcs_staging_uses_listed_generation_precondition(tmp_path:
             )
         ]
     )
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="current",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -884,17 +938,17 @@ def test_cleanup_stale_gcs_staging_uses_listed_generation_precondition(tmp_path:
     )
 
     with pytest.raises(RuntimeError, match="stale generation was deleted"):
-        dag._cleanup_stale_gcs_staging(storage_client, config, datetime(2026, 7, 5, tzinfo=UTC))
+        mods.extract.cleanup_stale_gcs_staging(storage_client, config, datetime(2026, 7, 5, tzinfo=UTC))
 
     assert storage_client.deleted_blob_names == []
 
 
 def test_configure_duckdb_build_connection_sets_resource_limits(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     connection = RecordingDuckdbConnection()
     temp_directory = tmp_path / "duckdb temp's"
 
-    dag._configure_duckdb_build_connection(connection, temp_directory)
+    mods.publish.configure_duckdb_build_connection(connection, temp_directory)
 
     escaped_temp_directory = temp_directory.as_posix().replace("'", "''")
     assert connection.queries == [
@@ -908,12 +962,12 @@ def test_configure_duckdb_build_connection_sets_resource_limits(tmp_path: Path) 
 
 def test_configure_duckdb_build_connection_applies_real_duckdb_settings(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     temp_directory = tmp_path / "duckdb-temp"
     temp_directory.mkdir()
 
     with duckdb.connect() as connection:
-        dag._configure_duckdb_build_connection(connection, temp_directory)
+        mods.publish.configure_duckdb_build_connection(connection, temp_directory)
         settings = connection.execute(
             """
             select
@@ -933,8 +987,8 @@ def test_configure_duckdb_build_connection_applies_real_duckdb_settings(tmp_path
 
 
 def test_publish_duckdb_removes_temp_file_after_build_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dag = _load_dag_module()
-    config = dag.ExportConfig(
+    mods = _load_serving_modules()
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -944,17 +998,22 @@ def test_publish_duckdb_removes_temp_file_after_build_failure(tmp_path: Path, mo
         max_duckdb_bytes=1000,
         cleanup_gcs_staging=False,
     )
-    source_stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=1) for table_name in dag.MART_TABLES]
-    parquet_paths_by_table = {table_name: [tmp_path / f"{table_name}.parquet"] for table_name in dag.MART_TABLES}
+    source_stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=1)
+        for table_name in mods.config.MART_TABLES
+    ]
+    parquet_paths_by_table = {
+        table_name: [tmp_path / f"{table_name}.parquet"] for table_name in mods.config.MART_TABLES
+    }
     temp_wal_path = tmp_path / ".ztm.duckdb.export-1.tmp.wal"
     temp_wal_path.write_text("stale wal", encoding="utf-8")
     stale_temp_dir = tmp_path / ".duckdb-tmp-export-1"
     stale_temp_dir.mkdir()
     (stale_temp_dir / "stale.tmp").write_text("stale", encoding="utf-8")
-    monkeypatch.setattr(dag, "_duckdb_module", FailingDuckdbModule)
+    monkeypatch.setattr(mods.publish, "duckdb_module", FailingDuckdbModule)
 
     with pytest.raises(RuntimeError, match="build failed"):
-        dag._publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
+        mods.publish.publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
     assert list(tmp_path.glob("*.tmp")) == []
     assert list(tmp_path.glob(".*.tmp")) == []
@@ -964,16 +1023,19 @@ def test_publish_duckdb_removes_temp_file_after_build_failure(tmp_path: Path, mo
 
 def test_build_partitioned_catalog_materializes_globals_and_exposes_shard_views(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     original_path = parquet_paths_by_table["mart_trip_daily"][0]
     generation_dir = tmp_path / "parquet" / "mart_trip_daily" / "service_date=2026-07-02" / "generation=test"
     generation_dir.mkdir(parents=True)
     generation_path = generation_dir / "part.parquet"
     original_path.replace(generation_path)
     parquet_paths_by_table["mart_trip_daily"] = [generation_path]
-    source_stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=10) for table_name in dag.MART_TABLES]
-    config = dag.ExportConfig(
+    source_stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=10)
+        for table_name in mods.config.MART_TABLES
+    ]
+    config = mods.config.ExportConfig(
         export_id="partitioned-1",
         output_dir=tmp_path,
         output_filename="catalog.duckdb",
@@ -988,10 +1050,10 @@ def test_build_partitioned_catalog_materializes_globals_and_exposes_shard_views(
     temp_directory.mkdir()
     catalog_path = tmp_path / "catalog.duckdb"
 
-    dag._build_partitioned_catalog_file(
+    mods.publish.build_partitioned_catalog_file(
         duckdb,
         catalog_path,
-        dag.DuckdbBuildInput(
+        mods.config.DuckdbBuildInput(
             parquet_paths_by_table=parquet_paths_by_table,
             source_stats=source_stats,
             config=config,
@@ -1020,26 +1082,29 @@ def test_build_partitioned_catalog_materializes_globals_and_exposes_shard_views(
 
 def test_partitioned_catalog_reads_column_subset_over_wider_cached_shards(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     slim_path = parquet_paths_by_table["fct_expected_stop_event"][0]
     wide_path = tmp_path / "wide_expected_stop_event.parquet"
     with duckdb.connect() as connection:
         connection.read_parquet(str(slim_path)).select("*, 12.5 as stop_distance_m").write_parquet(str(wide_path))
     # A shard cached before the column subset existed, listed first so it would set the schema.
     parquet_paths_by_table["fct_expected_stop_event"] = [wide_path, slim_path]
-    source_stats = [dag.TableStats(table_name=table_name, row_count=1, size_bytes=10) for table_name in dag.MART_TABLES]
+    source_stats = [
+        mods.config.TableStats(table_name=table_name, row_count=1, size_bytes=10)
+        for table_name in mods.config.MART_TABLES
+    ]
     temp_directory = tmp_path / "catalog-temp"
     temp_directory.mkdir()
     catalog_path = tmp_path / "catalog.duckdb"
 
-    dag._build_partitioned_catalog_file(
+    mods.publish.build_partitioned_catalog_file(
         duckdb,
         catalog_path,
-        dag.DuckdbBuildInput(
+        mods.config.DuckdbBuildInput(
             parquet_paths_by_table=parquet_paths_by_table,
             source_stats=source_stats,
-            config=replace(_test_export_config(dag, tmp_path), output_filename="catalog.duckdb"),
+            config=replace(_test_export_config(mods.config, tmp_path), output_filename="catalog.duckdb"),
             exported_at=datetime(2026, 7, 2, tzinfo=UTC),
             temp_directory=temp_directory,
         ),
@@ -1051,38 +1116,38 @@ def test_partitioned_catalog_reads_column_subset_over_wider_cached_shards(tmp_pa
             "select column_name from information_schema.columns where table_name = 'fct_expected_stop_event' "
             "order by ordinal_position"
         ).fetchall()
-    assert [row[0] for row in columns] == list(dag.EXPORT_COLUMNS_BY_TABLE["fct_expected_stop_event"])
+    assert [row[0] for row in columns] == list(mods.config.EXPORT_COLUMNS_BY_TABLE["fct_expected_stop_event"])
 
 
 def test_partitioned_catalog_paths_use_canonical_shared_root(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     config = replace(
-        _test_export_config(dag, tmp_path),
+        _test_export_config(mods.config, tmp_path),
         partitioned_store_view_root=Path("/serving"),
     )
     local_path = tmp_path / "parquet" / "mart_trip_daily" / "service_date=2026-07-02" / "part.parquet"
 
-    assert dag._partitioned_catalog_paths(config, [local_path]) == [
+    assert mods.local_cache.partitioned_catalog_paths(config, [local_path]) == [
         Path("/serving/parquet/mart_trip_daily/service_date=2026-07-02/part.parquet")
     ]
 
 
 def test_validate_partitioned_store_view_root_rejects_different_mount(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     different_root = tmp_path / "different"
     different_root.mkdir()
     config = replace(
-        _test_export_config(dag, tmp_path),
+        _test_export_config(mods.config, tmp_path),
         partitioned_store_view_root=different_root,
     )
 
     with pytest.raises(RuntimeError, match="must resolve to the same directory"):
-        dag._validate_partitioned_store_view_root(config)
+        mods.local_cache.validate_partitioned_store_view_root(config)
 
 
 def test_replace_local_partition_cache_atomically_activates_generation(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = replace(_test_export_config(dag, tmp_path), export_id="generation-1")
+    mods = _load_serving_modules()
+    config = replace(_test_export_config(mods.config, tmp_path), export_id="generation-1")
     cache_prefix = "prefix/partition_cache/mart_trip_daily/service_date=2026-07-02"
     storage_client = FakeStorageClient(
         [
@@ -1097,22 +1162,22 @@ def test_replace_local_partition_cache_atomically_activates_generation(tmp_path:
         ]
     )
 
-    paths = dag._replace_local_partition_cache(
+    paths = mods.local_cache.replace_local_partition_cache(
         storage_client,
         config,
         "mart_trip_daily",
         "2026-07-02",
     )
 
-    assert paths == dag._active_local_partition_paths(config, "mart_trip_daily", "2026-07-02")
+    assert paths == mods.local_cache.active_local_partition_paths(config, "mart_trip_daily", "2026-07-02")
     assert paths[0].read_text(encoding="utf-8") == "downloaded"
     assert "generation=generation-1" in paths[0].as_posix()
 
 
 def test_replace_local_partition_cache_failure_preserves_active_generation(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    old_config = replace(_test_export_config(dag, tmp_path), export_id="old")
-    old_partition_dir = dag._local_partition_cache_dir(
+    mods = _load_serving_modules()
+    old_config = replace(_test_export_config(mods.config, tmp_path), export_id="old")
+    old_partition_dir = mods.local_cache.local_partition_cache_dir(
         old_config,
         "mart_trip_daily",
         "service_date",
@@ -1122,12 +1187,12 @@ def test_replace_local_partition_cache_failure_preserves_active_generation(tmp_p
     old_generation_dir.mkdir(parents=True)
     old_path = old_generation_dir / "part-000.parquet"
     old_path.write_text("old", encoding="utf-8")
-    dag._write_metadata_file(
-        old_partition_dir / dag.PARTITION_CACHE_MANIFEST,
+    mods.metadata.write_metadata_file(
+        old_partition_dir / mods.config.PARTITION_CACHE_MANIFEST,
         {"export_id": "old", "parquet_files": [old_path.relative_to(tmp_path).as_posix()]},
     )
 
-    new_config = replace(_test_export_config(dag, tmp_path), export_id="new")
+    new_config = replace(_test_export_config(mods.config, tmp_path), export_id="new")
     cache_prefix = "prefix/partition_cache/mart_trip_daily/service_date=2026-07-02"
     new_blob_name = f"{cache_prefix}/generation=gcs-2/part-000.parquet"
     storage_client = FakeStorageClient(
@@ -1141,9 +1206,9 @@ def test_replace_local_partition_cache_failure_preserves_active_generation(tmp_p
     )
 
     with pytest.raises(RuntimeError, match="stale listed blob was downloaded"):
-        dag._replace_local_partition_cache(storage_client, new_config, "mart_trip_daily", "2026-07-02")
+        mods.local_cache.replace_local_partition_cache(storage_client, new_config, "mart_trip_daily", "2026-07-02")
 
-    assert dag._active_local_partition_paths(new_config, "mart_trip_daily", "2026-07-02") == [old_path]
+    assert mods.local_cache.active_local_partition_paths(new_config, "mart_trip_daily", "2026-07-02") == [old_path]
     assert not (old_partition_dir / "generation=new").exists()
 
 
@@ -1151,9 +1216,9 @@ def test_replace_local_partition_cache_enforces_disk_headroom(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     config = replace(
-        _test_export_config(dag, tmp_path),
+        _test_export_config(mods.config, tmp_path),
         partitioned_store_min_free_bytes=50,
     )
     cache_prefix = "prefix/partition_cache/mart_trip_daily/service_date=2026-07-02"
@@ -1167,16 +1232,16 @@ def test_replace_local_partition_cache_enforces_disk_headroom(
             ),
         ]
     )
-    monkeypatch.setattr(dag.shutil, "disk_usage", lambda _path: types.SimpleNamespace(free=100))
+    monkeypatch.setattr(mods.local_cache.shutil, "disk_usage", lambda _path: types.SimpleNamespace(free=100))
 
     with pytest.raises(RuntimeError, match="Insufficient serving disk headroom"):
-        dag._replace_local_partition_cache(storage_client, config, "mart_trip_daily", "2026-07-02")
+        mods.local_cache.replace_local_partition_cache(storage_client, config, "mart_trip_daily", "2026-07-02")
 
 
 def test_incomplete_local_generation_is_removed_before_retry(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = _test_export_config(dag, tmp_path)
-    partition_dir = dag._local_partition_cache_dir(
+    mods = _load_serving_modules()
+    config = _test_export_config(mods.config, tmp_path)
+    partition_dir = mods.local_cache.local_partition_cache_dir(
         config,
         "mart_trip_daily",
         "service_date",
@@ -1184,35 +1249,35 @@ def test_incomplete_local_generation_is_removed_before_retry(tmp_path: Path) -> 
     )
     incomplete_dir = partition_dir / "generation=interrupted"
     incomplete_dir.mkdir(parents=True)
-    (incomplete_dir / dag.LOCAL_GENERATION_PENDING_MARKER).touch()
+    (incomplete_dir / mods.config.LOCAL_GENERATION_PENDING_MARKER).touch()
     (incomplete_dir / "part.parquet").write_text("partial", encoding="utf-8")
 
-    assert dag._remove_incomplete_local_generations(config, "mart_trip_daily", "2026-07-02") == 1
+    assert mods.local_cache.remove_incomplete_local_generations(config, "mart_trip_daily", "2026-07-02") == 1
     assert not incomplete_dir.exists()
 
 
 def test_incomplete_generation_sweep_cleans_all_partitions_before_retry(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = _test_export_config(dag, tmp_path)
+    mods = _load_serving_modules()
+    config = _test_export_config(mods.config, tmp_path)
     incomplete_dirs = []
     for partition_date in ("2026-07-01", "2026-07-02"):
         incomplete_dir = (
-            dag._local_partition_cache_dir(config, "mart_trip_daily", "service_date", partition_date)
+            mods.local_cache.local_partition_cache_dir(config, "mart_trip_daily", "service_date", partition_date)
             / f"generation=interrupted-{partition_date}"
         )
         incomplete_dir.mkdir(parents=True)
-        (incomplete_dir / dag.LOCAL_GENERATION_PENDING_MARKER).touch()
+        (incomplete_dir / mods.config.LOCAL_GENERATION_PENDING_MARKER).touch()
         (incomplete_dir / "part.parquet").write_text("partial", encoding="utf-8")
         incomplete_dirs.append(incomplete_dir)
 
-    assert dag._remove_all_incomplete_local_generations(config) == 2
+    assert mods.local_cache.remove_all_incomplete_local_generations(config) == 2
     assert not any(path.exists() for path in incomplete_dirs)
 
 
 def test_cleanup_stale_local_generations_preserves_active_and_recent(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = replace(_test_export_config(dag, tmp_path), staging_retention_days=3)
-    partition_dir = dag._local_partition_cache_dir(
+    mods = _load_serving_modules()
+    config = replace(_test_export_config(mods.config, tmp_path), staging_retention_days=3)
+    partition_dir = mods.local_cache.local_partition_cache_dir(
         config,
         "mart_trip_daily",
         "service_date",
@@ -1225,11 +1290,11 @@ def test_cleanup_stale_local_generations_preserves_active_and_recent(tmp_path: P
         generation_dir.mkdir(parents=True)
         (generation_dir / "part.parquet").write_text(generation_dir.name, encoding="utf-8")
     active_path = active_dir / "part.parquet"
-    (recent_dir / dag.LOCAL_GENERATION_INACTIVE_MARKER).touch()
-    stale_marker = stale_dir / dag.LOCAL_GENERATION_INACTIVE_MARKER
+    (recent_dir / mods.config.LOCAL_GENERATION_INACTIVE_MARKER).touch()
+    stale_marker = stale_dir / mods.config.LOCAL_GENERATION_INACTIVE_MARKER
     stale_marker.touch()
-    dag._write_metadata_file(
-        partition_dir / dag.PARTITION_CACHE_MANIFEST,
+    mods.metadata.write_metadata_file(
+        partition_dir / mods.config.PARTITION_CACHE_MANIFEST,
         {"export_id": "active", "parquet_files": [active_path.relative_to(tmp_path).as_posix()]},
     )
     now = datetime(2026, 7, 10, tzinfo=UTC)
@@ -1237,7 +1302,7 @@ def test_cleanup_stale_local_generations_preserves_active_and_recent(tmp_path: P
     os.utime(active_dir, (stale_timestamp, stale_timestamp))
     os.utime(stale_marker, (stale_timestamp, stale_timestamp))
 
-    deleted_count = dag._cleanup_stale_local_generations(config, now)
+    deleted_count = mods.local_cache.cleanup_stale_local_generations(config, now)
 
     assert deleted_count == 1
     assert active_dir.exists()
@@ -1246,38 +1311,39 @@ def test_cleanup_stale_local_generations_preserves_active_and_recent(tmp_path: P
 
 
 def test_cleanup_marks_unmanifested_generation_before_deleting_it(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = replace(_test_export_config(dag, tmp_path), staging_retention_days=3)
+    mods = _load_serving_modules()
+    config = replace(_test_export_config(mods.config, tmp_path), staging_retention_days=3)
     orphan_dir = (
-        dag._local_partition_cache_dir(config, "mart_trip_daily", "service_date", "2026-07-02") / "generation=orphan"
+        mods.local_cache.local_partition_cache_dir(config, "mart_trip_daily", "service_date", "2026-07-02")
+        / "generation=orphan"
     )
     orphan_dir.mkdir(parents=True)
     (orphan_dir / "part.parquet").write_text("orphan", encoding="utf-8")
 
-    assert dag._cleanup_stale_local_generations(config, datetime(2026, 7, 10, tzinfo=UTC)) == 0
-    marker = orphan_dir / dag.LOCAL_GENERATION_INACTIVE_MARKER
+    assert mods.local_cache.cleanup_stale_local_generations(config, datetime(2026, 7, 10, tzinfo=UTC)) == 0
+    marker = orphan_dir / mods.config.LOCAL_GENERATION_INACTIVE_MARKER
     assert marker.exists()
     old_timestamp = datetime(2026, 7, 1, tzinfo=UTC).timestamp()
     os.utime(marker, (old_timestamp, old_timestamp))
 
-    assert dag._cleanup_stale_local_generations(config, datetime(2026, 7, 10, tzinfo=UTC)) == 1
+    assert mods.local_cache.cleanup_stale_local_generations(config, datetime(2026, 7, 10, tzinfo=UTC)) == 1
     assert not orphan_dir.exists()
 
 
 def test_removed_source_partition_deactivates_local_manifest(tmp_path: Path) -> None:
-    dag = _load_dag_module()
-    config = _test_export_config(dag, tmp_path)
-    removed_dir = dag._local_partition_cache_dir(
+    mods = _load_serving_modules()
+    config = _test_export_config(mods.config, tmp_path)
+    removed_dir = mods.local_cache.local_partition_cache_dir(
         config,
         "mart_trip_daily",
         "service_date",
         "2026-07-01",
     )
     removed_dir.mkdir(parents=True)
-    manifest_path = removed_dir / dag.PARTITION_CACHE_MANIFEST
+    manifest_path = removed_dir / mods.config.PARTITION_CACHE_MANIFEST
     manifest_path.write_text("{}", encoding="utf-8")
 
-    dag._deactivate_removed_local_partitions(config, "mart_trip_daily", {"2026-07-02"})
+    mods.local_cache.deactivate_removed_local_partitions(config, "mart_trip_daily", {"2026-07-02"})
 
     assert not manifest_path.exists()
 
@@ -1285,10 +1351,10 @@ def test_removed_source_partition_deactivates_local_manifest(tmp_path: Path) -> 
 @pytest.mark.parametrize("partitioned_store", [False, True])
 def test_publish_duckdb_builds_queryable_file_with_metadata(tmp_path: Path, *, partitioned_store: bool) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
@@ -1296,9 +1362,9 @@ def test_publish_duckdb_builds_queryable_file_with_metadata(tmp_path: Path, *, p
             max_date="2026-07-02" if table_name == "mart_trip_daily" else None,
             date_count=6 if table_name == "mart_trip_daily" else None,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -1310,7 +1376,7 @@ def test_publish_duckdb_builds_queryable_file_with_metadata(tmp_path: Path, *, p
         partitioned_store=partitioned_store,
     )
 
-    result = dag._publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
+    result = mods.publish.publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
     assert Path(result.duckdb_path).exists()
     assert Path(result.metadata_path).exists()
@@ -1319,10 +1385,12 @@ def test_publish_duckdb_builds_queryable_file_with_metadata(tmp_path: Path, *, p
         assert connection.execute("select count(*) from mart_trip_daily").fetchone()[0] == 1
         assert connection.execute("select export_id from export_metadata").fetchone()[0] == "export-1"
         assert connection.execute("select exported_table_count from export_metadata").fetchone()[0] == len(
-            dag.MART_TABLES
+            mods.config.MART_TABLES
         )
         assert connection.execute("select semantic_validation_status from export_metadata").fetchone()[0] == "pass"
-        assert connection.execute("select count(*) from export_table_stats").fetchone()[0] == len(dag.MART_TABLES)
+        assert connection.execute("select count(*) from export_table_stats").fetchone()[0] == len(
+            mods.config.MART_TABLES
+        )
         assert connection.execute("select count(*) from mart_mode_window_summary").fetchone()[0] == 1
         assert connection.execute("select count(*) from mart_hour_window_summary").fetchone()[0] == 1
         assert connection.execute("select count(*) from mart_worst_delay_event").fetchone()[0] == 1
@@ -1358,23 +1426,25 @@ def test_publish_duckdb_builds_queryable_file_with_metadata(tmp_path: Path, *, p
 
 
 def test_export_metadata_includes_last_export_and_poller_status(tmp_path: Path) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     exported_at = datetime(2026, 7, 6, 12, tzinfo=UTC)
-    metadata = dag._export_metadata(
-        dag.ExportConfig(
-            export_id="export-1",
-            output_dir=tmp_path,
-            output_filename="ztm.duckdb",
-            gcs_bucket="bucket",
-            gcs_prefix="prefix",
-            max_source_bytes=1000,
-            max_duckdb_bytes=1000,
-            cleanup_gcs_staging=False,
-        ),
-        [dag.TableStats(table_name="mart_trip_daily", row_count=1, size_bytes=10)],
-        exported_at,
-        duckdb_size_bytes=100,
-        poller_status={"status": "healthy"},
+    metadata = mods.metadata.build_export_metadata(
+        mods.config.ExportMetadataInput(
+            config=mods.config.ExportConfig(
+                export_id="export-1",
+                output_dir=tmp_path,
+                output_filename="ztm.duckdb",
+                gcs_bucket="bucket",
+                gcs_prefix="prefix",
+                max_source_bytes=1000,
+                max_duckdb_bytes=1000,
+                cleanup_gcs_staging=False,
+            ),
+            source_stats=[mods.config.TableStats(table_name="mart_trip_daily", row_count=1, size_bytes=10)],
+            exported_at=exported_at,
+            duckdb_size_bytes=100,
+            poller_status={"status": "healthy"},
+        )
     )
 
     assert metadata["last_export_at"] == exported_at.isoformat()
@@ -1382,7 +1452,7 @@ def test_export_metadata_includes_last_export_and_poller_status(tmp_path: Path) 
 
 
 def test_poller_status_sanitizes_private_heartbeat() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     heartbeat = {
         "updated_at": "2026-07-06T12:00:00+00:00",
         "status": "ok",
@@ -1404,7 +1474,7 @@ def test_poller_status_sanitizes_private_heartbeat() -> None:
         },
     }
 
-    status = dag._poller_status(
+    status = mods.metadata.poller_status(
         FakeStorageClient([FakeBlob("health/poller/latest.json", data=json.dumps(heartbeat).encode())]),
         datetime(2026, 7, 6, 12, 1, tzinfo=UTC),
         "ztm-analytics-bucket",
@@ -1433,10 +1503,10 @@ def test_poller_status_sanitizes_private_heartbeat() -> None:
 
 
 def test_poller_status_marks_old_heartbeat_stale() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     heartbeat = {"updated_at": "2026-07-06T12:00:00+00:00", "status": "ok", "vehicle_types": {}}
 
-    status = dag._poller_status(
+    status = mods.metadata.poller_status(
         FakeStorageClient([FakeBlob("health/poller/latest.json", data=json.dumps(heartbeat).encode())]),
         datetime(2026, 7, 6, 12, 3, 1, tzinfo=UTC),
         "ztm-analytics-bucket",
@@ -1446,9 +1516,11 @@ def test_poller_status_marks_old_heartbeat_stale() -> None:
 
 
 def test_poller_status_returns_unknown_when_heartbeat_missing() -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    status = dag._poller_status(FakeStorageClient([]), datetime(2026, 7, 6, 12, tzinfo=UTC), "ztm-analytics-bucket")
+    status = mods.metadata.poller_status(
+        FakeStorageClient([]), datetime(2026, 7, 6, 12, tzinfo=UTC), "ztm-analytics-bucket"
+    )
 
     assert status["status"] == "unknown"
     assert status["error_type"] == "RuntimeError"
@@ -1464,9 +1536,9 @@ def test_poller_status_returns_unknown_when_heartbeat_missing() -> None:
     ],
 )
 def test_poller_status_returns_unknown_for_malformed_heartbeat(payload: bytes) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
-    status = dag._poller_status(
+    status = mods.metadata.poller_status(
         FakeStorageClient([FakeBlob("health/poller/latest.json", data=payload)]),
         datetime(2026, 7, 6, 12, tzinfo=UTC),
         "ztm-analytics-bucket",
@@ -1477,14 +1549,17 @@ def test_poller_status_returns_unknown_for_malformed_heartbeat(payload: bytes) -
 
 def test_publish_duckdb_keeps_previous_file_when_validation_fails(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     final_path = tmp_path / "ztm.duckdb"
     metadata_path = tmp_path / "ztm.duckdb.meta.json"
     final_path.write_text("old duckdb", encoding="utf-8")
     metadata_path.write_text("old metadata", encoding="utf-8")
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
-    source_stats = [dag.TableStats(table_name=table_name, row_count=2, size_bytes=10) for table_name in dag.MART_TABLES]
-    config = dag.ExportConfig(
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
+    source_stats = [
+        mods.config.TableStats(table_name=table_name, row_count=2, size_bytes=10)
+        for table_name in mods.config.MART_TABLES
+    ]
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -1497,7 +1572,7 @@ def test_publish_duckdb_keeps_previous_file_when_validation_fails(tmp_path: Path
     )
 
     with pytest.raises(RuntimeError, match="row count mismatch"):
-        dag._publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
+        mods.publish.publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
     assert final_path.read_text(encoding="utf-8") == "old duckdb"
     assert metadata_path.read_text(encoding="utf-8") == "old metadata"
@@ -1508,29 +1583,29 @@ def test_publish_duckdb_keeps_previous_file_when_validation_fails(tmp_path: Path
 
 def test_failed_partitioned_publication_keeps_previous_catalog_queryable(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    old_inputs = _write_minimal_parquet_files(tmp_path / "old", dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    old_inputs = _write_minimal_parquet_files(tmp_path / "old", mods.config.MART_TABLES, duckdb)
     old_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
     old_config = replace(
-        _test_export_config(dag, tmp_path),
+        _test_export_config(mods.config, tmp_path),
         export_id="old",
         partitioned_store=True,
     )
-    dag._publish_duckdb(old_config, old_inputs, old_stats, datetime(2026, 7, 2, tzinfo=UTC))
+    mods.publish.publish_duckdb(old_config, old_inputs, old_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
-    new_inputs = _write_minimal_parquet_files(tmp_path / "new", dag.MART_TABLES, duckdb)
+    new_inputs = _write_minimal_parquet_files(tmp_path / "new", mods.config.MART_TABLES, duckdb)
     invalid_stats = [replace(stat, row_count=stat.row_count + 1) for stat in old_stats]
     new_config = replace(old_config, export_id="new")
 
     with pytest.raises(RuntimeError, match="row count mismatch"):
-        dag._publish_duckdb(new_config, new_inputs, invalid_stats, datetime(2026, 7, 3, tzinfo=UTC))
+        mods.publish.publish_duckdb(new_config, new_inputs, invalid_stats, datetime(2026, 7, 3, tzinfo=UTC))
 
     with duckdb.connect(tmp_path / "ztm.duckdb", read_only=True) as connection:
         assert connection.execute("select export_id from export_metadata").fetchone()[0] == "old"
@@ -1539,29 +1614,29 @@ def test_failed_partitioned_publication_keeps_previous_catalog_queryable(tmp_pat
 
 def test_publish_duckdb_blocks_semantic_failure_and_keeps_previous_artifact(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     final_path = tmp_path / "ztm.duckdb"
     metadata_path = tmp_path / "ztm.duckdb.meta.json"
     final_path.write_text("old duckdb", encoding="utf-8")
     metadata_path.write_text("old metadata", encoding="utf-8")
     parquet_paths_by_table = _write_minimal_parquet_files(
         tmp_path,
-        dag.MART_TABLES,
+        mods.config.MART_TABLES,
         duckdb,
         duplicate_trip=True,
     )
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name in {"mart_trip_daily", "mart_pipeline_status"} else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
-    config = _test_export_config(dag, tmp_path)
+    config = _test_export_config(mods.config, tmp_path)
 
     with pytest.raises(RuntimeError, match="mart_trip_daily_unique_key"):
-        dag._publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
+        mods.publish.publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
     assert final_path.read_text(encoding="utf-8") == "old duckdb"
     assert metadata_path.read_text(encoding="utf-8") == "old metadata"
@@ -1570,25 +1645,25 @@ def test_publish_duckdb_blocks_semantic_failure_and_keeps_previous_artifact(tmp_
 
 def test_publish_duckdb_blocks_invalid_pipeline_status(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     parquet_paths_by_table = _write_minimal_parquet_files(
         tmp_path,
-        dag.MART_TABLES,
+        mods.config.MART_TABLES,
         duckdb,
         invalid_status=True,
     )
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
 
     with pytest.raises(RuntimeError, match="mart_pipeline_status_contract"):
-        dag._publish_duckdb(
-            _test_export_config(dag, tmp_path),
+        mods.publish.publish_duckdb(
+            _test_export_config(mods.config, tmp_path),
             parquet_paths_by_table,
             source_stats,
             datetime(2026, 7, 2, tzinfo=UTC),
@@ -1597,22 +1672,22 @@ def test_publish_duckdb_blocks_invalid_pipeline_status(tmp_path: Path) -> None:
 
 def test_publish_duckdb_checks_corrupt_changed_date_before_clean_latest_date(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     parquet_paths_by_table = _write_minimal_parquet_files(
         tmp_path,
-        dag.MART_TABLES,
+        mods.config.MART_TABLES,
         duckdb,
         historical_duplicate_trip=True,
     )
     row_counts = {"dim_serving_date": 2, "mart_mode_window_summary": 2, "mart_pipeline_status": 2, "mart_trip_daily": 3}
     source_stats = [
-        dag.TableStats(table_name=table_name, row_count=row_counts.get(table_name, 1), size_bytes=10)
-        for table_name in dag.MART_TABLES
+        mods.config.TableStats(table_name=table_name, row_count=row_counts.get(table_name, 1), size_bytes=10)
+        for table_name in mods.config.MART_TABLES
     ]
-    config = replace(_test_export_config(dag, tmp_path), changed_partition_dates=("2026-07-01",))
+    config = replace(_test_export_config(mods.config, tmp_path), changed_partition_dates=("2026-07-01",))
 
     with pytest.raises(RuntimeError, match="mart_trip_daily_unique_key"):
-        dag._publish_duckdb(
+        mods.publish.publish_duckdb(
             config,
             parquet_paths_by_table,
             source_stats,
@@ -1622,24 +1697,24 @@ def test_publish_duckdb_checks_corrupt_changed_date_before_clean_latest_date(tmp
 
 def test_publish_duckdb_records_warning_only_degradation(tmp_path: Path) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     parquet_paths_by_table = _write_minimal_parquet_files(
         tmp_path,
-        dag.MART_TABLES,
+        mods.config.MART_TABLES,
         duckdb,
         incomplete_status=True,
     )
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
 
-    result = dag._publish_duckdb(
-        _test_export_config(dag, tmp_path),
+    result = mods.publish.publish_duckdb(
+        _test_export_config(mods.config, tmp_path),
         parquet_paths_by_table,
         source_stats,
         datetime(2026, 7, 2, tzinfo=UTC),
@@ -1660,8 +1735,8 @@ def test_publish_duckdb_records_warning_only_degradation(tmp_path: Path) -> None
 
 
 def test_semantic_validation_timeout_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dag = _load_dag_module()
-    config = _test_export_config(dag, tmp_path)
+    mods = _load_serving_modules()
+    config = _test_export_config(mods.config, tmp_path)
 
     class TimeoutProcess:
         pid = 999_999
@@ -1669,23 +1744,23 @@ def test_semantic_validation_timeout_fails_closed(tmp_path: Path, monkeypatch: p
 
         def communicate(self, timeout: int | None = None) -> tuple[str, str]:
             if timeout is not None:
-                raise dag.subprocess.TimeoutExpired(["validator"], timeout)
+                raise mods.publish.subprocess.TimeoutExpired(["validator"], timeout)
             return "", ""
 
         def kill(self) -> None:
             return None
 
-    monkeypatch.setattr(dag.subprocess, "Popen", lambda *_args, **_kwargs: TimeoutProcess())
+    monkeypatch.setattr(mods.publish.subprocess, "Popen", lambda *_args, **_kwargs: TimeoutProcess())
 
     with pytest.raises(RuntimeError, match="timed out after 600 seconds"):
-        dag._run_semantic_validation(config, tmp_path / "candidate.duckdb", tmp_path / "validation-temp")
+        mods.publish.run_semantic_validation(config, tmp_path / "candidate.duckdb", tmp_path / "validation-temp")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group termination is a Linux runtime contract")
 def test_semantic_validation_terminates_timed_out_process_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     survived_path = tmp_path / "survived"
     child_code = (
         "import pathlib, time; time.sleep(1.5); "
@@ -1695,11 +1770,11 @@ def test_semantic_validation_terminates_timed_out_process_group(
         f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child_code!r}])\ntime.sleep(30)\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(dag, "__file__", str(tmp_path / "dag_serving_export.py"))
-    config = replace(_test_export_config(dag, tmp_path), validation_timeout_seconds=1)
+    monkeypatch.setattr(mods.publish, "__file__", str(tmp_path / "serving_export_publish.py"))
+    config = replace(_test_export_config(mods.config, tmp_path), validation_timeout_seconds=1)
 
     with pytest.raises(RuntimeError, match="timed out after 1 seconds"):
-        dag._run_semantic_validation(config, tmp_path / "candidate.duckdb", tmp_path / "validation-temp")
+        mods.publish.run_semantic_validation(config, tmp_path / "candidate.duckdb", tmp_path / "validation-temp")
 
     time.sleep(1)
     assert not survived_path.exists()
@@ -1733,10 +1808,10 @@ def test_semantic_validation_terminates_timed_out_process_group(
     ],
 )
 def test_semantic_validation_rejects_malformed_child_reports(report: dict[str, object]) -> None:
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
 
     with pytest.raises(TypeError, match="invalid report"):
-        dag._validate_semantic_report(report)
+        mods.publish.validate_semantic_report(report)
 
 
 def test_semantic_validation_report_exposes_warning_truncation() -> None:
@@ -1809,20 +1884,20 @@ def test_validator_reaches_contract_checks_under_process_memory_limit(tmp_path: 
 @pytest.mark.parametrize("stack_limit_mb", [8, 16])
 def test_validator_exits_cleanly_after_success_under_process_memory_limit(tmp_path: Path, stack_limit_mb: int) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     source_stats = [
-        dag.TableStats(table_name, 2 if table_name == "mart_pipeline_status" else 1, 10)
-        for table_name in dag.MART_TABLES
+        mods.config.TableStats(table_name, 2 if table_name == "mart_pipeline_status" else 1, 10)
+        for table_name in mods.config.MART_TABLES
     ]
     candidate_path = tmp_path / "candidate.duckdb"
-    dag._build_duckdb_file(
+    mods.publish.build_duckdb_file(
         duckdb,
         candidate_path,
-        dag.DuckdbBuildInput(
+        mods.config.DuckdbBuildInput(
             paths_by_table,
             source_stats,
-            _test_export_config(dag, tmp_path),
+            _test_export_config(mods.config, tmp_path),
             datetime(2026, 7, 2, tzinfo=UTC),
             tmp_path / "build-temp",
         ),
@@ -1873,21 +1948,21 @@ def test_validator_batches_dates_under_half_the_process_memory_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     validator = _load_validator_module()
-    paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     source_stats = [
-        dag.TableStats(table_name, 2 if table_name == "mart_pipeline_status" else 1, 10)
-        for table_name in dag.MART_TABLES
+        mods.config.TableStats(table_name, 2 if table_name == "mart_pipeline_status" else 1, 10)
+        for table_name in mods.config.MART_TABLES
     ]
     candidate_path = tmp_path / "candidate.duckdb"
-    dag._build_duckdb_file(
+    mods.publish.build_duckdb_file(
         duckdb,
         candidate_path,
-        dag.DuckdbBuildInput(
+        mods.config.DuckdbBuildInput(
             paths_by_table,
             source_stats,
-            _test_export_config(dag, tmp_path),
+            _test_export_config(mods.config, tmp_path),
             datetime(2026, 7, 2, tzinfo=UTC),
             tmp_path / "build-temp",
         ),
@@ -1924,21 +1999,21 @@ def test_publish_duckdb_cleans_temp_files_when_metadata_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     final_path = tmp_path / "ztm.duckdb"
     metadata_path = tmp_path / "ztm.duckdb.meta.json"
     final_path.write_text("old duckdb", encoding="utf-8")
     metadata_path.write_text("old metadata", encoding="utf-8")
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
-    config = dag.ExportConfig(
+    config = mods.config.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",
@@ -1952,10 +2027,10 @@ def test_publish_duckdb_cleans_temp_files_when_metadata_write_fails(
     def fail_metadata_write(_path: Path, _metadata: dict[str, object]) -> None:
         raise RuntimeError("metadata write failed")
 
-    monkeypatch.setattr(dag, "_write_metadata_file", fail_metadata_write)
+    monkeypatch.setattr(mods.metadata, "write_metadata_file", fail_metadata_write)
 
     with pytest.raises(RuntimeError, match="metadata write failed"):
-        dag._publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
+        mods.publish.publish_duckdb(config, parquet_paths_by_table, source_stats, datetime(2026, 7, 2, tzinfo=UTC))
 
     assert list(tmp_path.glob("*.tmp")) == []
     assert list(tmp_path.glob(".*.tmp")) == []
@@ -1969,19 +2044,19 @@ def test_publish_duckdb_restores_sidecar_when_database_swap_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
+    mods = _load_serving_modules()
     final_path = tmp_path / "ztm.duckdb"
     metadata_path = tmp_path / "ztm.duckdb.meta.json"
     final_path.write_text("old duckdb", encoding="utf-8")
     metadata_path.write_text("old metadata", encoding="utf-8")
-    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    parquet_paths_by_table = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     source_stats = [
-        dag.TableStats(
+        mods.config.TableStats(
             table_name=table_name,
             row_count=2 if table_name == "mart_pipeline_status" else 1,
             size_bytes=10,
         )
-        for table_name in dag.MART_TABLES
+        for table_name in mods.config.MART_TABLES
     ]
     original_replace = Path.replace
 
@@ -1993,8 +2068,8 @@ def test_publish_duckdb_restores_sidecar_when_database_swap_fails(
     monkeypatch.setattr(Path, "replace", fail_database_swap)
 
     with pytest.raises(OSError, match="database swap failed"):
-        dag._publish_duckdb(
-            _test_export_config(dag, tmp_path),
+        mods.publish.publish_duckdb(
+            _test_export_config(mods.config, tmp_path),
             parquet_paths_by_table,
             source_stats,
             datetime(2026, 7, 2, tzinfo=UTC),
@@ -2015,24 +2090,25 @@ def test_dag_is_asset_scheduled_and_exposes_single_export_task() -> None:
     assert dag.export_serving_duckdb.kwargs == {"retries": 0, "on_failure_callback": dag.airflow_failure_alert}
 
 
+def _load_serving_modules() -> ServingExportModules:
+    dag = _load_dag_module()
+    return ServingExportModules(
+        dag=dag,
+        config=sys.modules["serving_export_config"],
+        metadata=sys.modules["serving_export_metadata"],
+        extract=sys.modules["serving_export_extract"],
+        local_cache=sys.modules["serving_export_local_cache"],
+        publish=sys.modules["serving_export_publish"],
+    )
+
+
 def _load_dag_module() -> types.ModuleType:
-    _install_airflow_stubs()
-    _install_google_stubs()
-    sys.modules.pop("ztm_airflow_common", None)
-
-    dag_dir = Path(__file__).parents[1] / "dags"
-    if str(dag_dir) not in sys.path:
-        sys.path.insert(0, str(dag_dir))
-    module_path = dag_dir / "dag_serving_export.py"
-    module_name = "dag_serving_export_under_test"
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("failed to load DAG module spec")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_dags_module(
+        "dag_serving_export",
+        clear_modules=SERVING_EXPORT_MODULES,
+        bigquery_client_factory=lambda _project: FakeBigQueryClient(),
+        storage_client_factory=lambda _project: FakeStorageClient([]),
+    )
 
 
 def _load_validator_module() -> types.ModuleType:
@@ -2043,94 +2119,6 @@ def _load_validator_module() -> types.ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _install_airflow_stubs() -> None:
-    airflow_module = types.ModuleType("airflow")
-    airflow_sdk_module = types.ModuleType("airflow.sdk")
-
-    airflow_sdk_module.DAG = FakeDAG
-    airflow_sdk_module.task = FakeTaskDecorator()
-    airflow_sdk_module.get_current_context = lambda: {"dag_run": FakeDagRun({})}
-    airflow_sdk_module.Asset = FakeAsset
-    airflow_sdk_module.PartitionedAssetTimetable = FakePartitionedAssetTimetable
-
-    sys.modules["airflow"] = airflow_module
-    sys.modules["airflow.sdk"] = airflow_sdk_module
-
-
-def _install_google_stubs() -> None:
-    google_module = types.ModuleType("google")
-    google_api_core_module = types.ModuleType("google.api_core")
-    google_api_core_exceptions_module = types.ModuleType("google.api_core.exceptions")
-    google_cloud_module = types.ModuleType("google.cloud")
-    bigquery_module = types.ModuleType("google.cloud.bigquery")
-    storage_module = types.ModuleType("google.cloud.storage")
-
-    google_api_core_exceptions_module.Conflict = Conflict
-    google_api_core_exceptions_module.NotFound = NotFound
-    bigquery_module.Client = lambda project: FakeBigQueryClient()
-    bigquery_module.ExtractJobConfig = FakeExtractJobConfig
-    bigquery_module.DestinationFormat = types.SimpleNamespace(PARQUET="PARQUET")
-    bigquery_module.Compression = types.SimpleNamespace(ZSTD="ZSTD")
-    storage_module.Client = lambda project: FakeStorageClient([])
-    google_cloud_module.bigquery = bigquery_module
-    google_cloud_module.storage = storage_module
-
-    sys.modules["google"] = google_module
-    sys.modules["google.api_core"] = google_api_core_module
-    sys.modules["google.api_core.exceptions"] = google_api_core_exceptions_module
-    sys.modules["google.cloud"] = google_cloud_module
-    sys.modules["google.cloud.bigquery"] = bigquery_module
-    sys.modules["google.cloud.storage"] = storage_module
-
-
-class FakeTaskDecorator:
-    def __call__(self, function: Any | None = None, **kwargs: Any) -> Any:
-        if function is None:
-            return lambda decorated: FakeTask(decorated, kwargs)
-        return FakeTask(function, kwargs)
-
-
-class FakeTask:
-    def __init__(self, function: Any, kwargs: dict[str, Any] | None = None) -> None:
-        self.function = function
-        self.kwargs = kwargs or {}
-
-    def __call__(self, *_args: object, **_kwargs: object) -> FakeTask:
-        return self
-
-
-class FakeAsset:
-    def __init__(self, uri: str, *, name: str | None = None) -> None:
-        self.uri = uri
-        self.name = name
-
-
-class FakePartitionedAssetTimetable:
-    def __init__(self, *, assets: FakeAsset) -> None:
-        self.assets = assets
-
-
-class FakeDAG:
-    def __init__(self, **kwargs: object) -> None:
-        self.kwargs = kwargs
-
-    def __enter__(self) -> FakeDAG:
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        return None
-
-
-@dataclass(frozen=True)
-class FakeDagRun:
-    conf: dict[str, object]
-
-
-@dataclass(frozen=True)
-class FakeAssetEvent:
-    extra: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -2197,8 +2185,7 @@ class QueryCall:
 
 
 class FakeStatsBigQueryClient:
-    def __init__(self, dag: types.ModuleType) -> None:
-        self.dag = dag
+    def __init__(self) -> None:
         self.queries: list[str] = []
         self.table_refs: list[str] = []
         self.partition_table_refs: list[str] = []
@@ -2232,12 +2219,6 @@ class FakeTableMetadata:
     num_rows: int
     num_bytes: int
     time_partitioning: object | None = object()
-
-
-class FakeExtractJobConfig:
-    def __init__(self, *, destination_format: str, compression: str | None = None) -> None:
-        self.destination_format = destination_format
-        self.compression = compression
 
 
 class FakeJob:
@@ -2334,14 +2315,6 @@ class FakeBlob:
         self.data = data.encode()
 
 
-class Conflict(Exception):
-    pass
-
-
-class NotFound(Exception):
-    pass
-
-
 class RecordingDuckdbConnection:
     def __init__(self) -> None:
         self.queries: list[str] = []
@@ -2429,8 +2402,8 @@ def _add_historical_duplicate_trip(connection: Any, paths_by_table: dict[str, li
         replacement.replace(path)
 
 
-def _test_export_config(dag: Any, tmp_path: Path) -> Any:
-    return dag.ExportConfig(
+def _test_export_config(config_module: Any, tmp_path: Path) -> Any:
+    return config_module.ExportConfig(
         export_id="export-1",
         output_dir=tmp_path,
         output_filename="ztm.duckdb",

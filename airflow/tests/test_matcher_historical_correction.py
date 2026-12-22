@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from .test_dag_daily_gps import PreconditionFailed, _install_airflow_stubs, _install_google_stubs
+from .stubs import PreconditionFailed, install_airflow_stubs, install_google_stubs
 
 
 def _query_config(**kwargs: object) -> types.SimpleNamespace:
@@ -440,8 +440,8 @@ class FakeUploadClient:
 
 
 def _load_planner() -> types.ModuleType:
-    _install_airflow_stubs()
-    _install_google_stubs()
+    install_airflow_stubs()
+    install_google_stubs()
     sys.modules.pop("ztm_airflow_common", None)
     sys.modules.pop("matcher_historical_correction", None)
     dag_dir = Path(__file__).parents[1] / "dags"

@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 from .test_dag_serving_export import (
-    _load_dag_module,
+    _load_serving_modules,
     _load_validator_module,
     _test_export_config,
     _write_minimal_parquet_files,
@@ -28,8 +28,8 @@ def validator() -> Any:
 @pytest.fixture
 def pattern_connection(tmp_path: Path) -> Any:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    paths = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    paths = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     with duckdb.connect() as connection:
         for table_name, table_paths in paths.items():
             connection.execute(f"create table {table_name} as select * from read_parquet(?)", [str(table_paths[0])])
@@ -191,8 +191,8 @@ def test_pattern_failure_blocks_publication_and_preserves_previous_artifacts(
     tmp_path: Path, partitioned_store: bool
 ) -> None:
     duckdb = pytest.importorskip("duckdb")
-    dag = _load_dag_module()
-    paths = _write_minimal_parquet_files(tmp_path, dag.MART_TABLES, duckdb)
+    mods = _load_serving_modules()
+    paths = _write_minimal_parquet_files(tmp_path, mods.config.MART_TABLES, duckdb)
     call_path = paths["mart_line_course_stop_window"][0]
     replacement_path = call_path.with_name("invalid.parquet")
     with duckdb.connect() as connection:
@@ -200,14 +200,17 @@ def test_pattern_failure_blocks_publication_and_preserves_previous_artifacts(
             str(replacement_path)
         )
     replacement_path.replace(call_path)
-    stats = [dag.TableStats(table, 2 if table == "mart_pipeline_status" else 1, 10) for table in dag.MART_TABLES]
-    config = replace(_test_export_config(dag, tmp_path), partitioned_store=partitioned_store)
+    stats = [
+        mods.config.TableStats(table, 2 if table == "mart_pipeline_status" else 1, 10)
+        for table in mods.config.MART_TABLES
+    ]
+    config = replace(_test_export_config(mods.config, tmp_path), partitioned_store=partitioned_store)
     artifact = tmp_path / "ztm.duckdb"
     metadata = tmp_path / "ztm.duckdb.meta.json"
     artifact.write_bytes(b"old artifact")
     metadata.write_bytes(b"old metadata")
     with pytest.raises(RuntimeError, match="route_pattern_stop_contract"):
-        dag._publish_duckdb(config, paths, stats, datetime(2026, 7, 2, tzinfo=UTC))
+        mods.publish.publish_duckdb(config, paths, stats, datetime(2026, 7, 2, tzinfo=UTC))
     assert artifact.read_bytes() == b"old artifact"
     assert metadata.read_bytes() == b"old metadata"
 
