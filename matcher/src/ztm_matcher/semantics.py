@@ -179,11 +179,6 @@ def iter_stop_semantics(duty_rows: list[dict[str, Any]], snapshot: Snapshot) -> 
             }
 
 
-def stop_semantics(duty_rows: list[dict[str, Any]], snapshot: Snapshot) -> list[dict[str, Any]]:
-    """Materialize compact fixture output; production uses the bounded iterator."""
-    return list(iter_stop_semantics(duty_rows, snapshot))
-
-
 def _classification_evidence(current: dict[str, Any], row: StopTime, kind: str) -> list[str]:
     if current["is_depot_segment"]:
         return ["explicit_non_passenger_service"]

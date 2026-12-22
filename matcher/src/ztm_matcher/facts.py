@@ -162,24 +162,6 @@ def classify_trip(metrics: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def expected_status(
-    *,
-    direct_confidence: str | None,
-    stop_service_class: str,
-    trip_service_observation_class: str,
-) -> tuple[str, list[str]]:
-    """Classify an accepted settled passenger occurrence without interpolating it."""
-    if direct_confidence == "high":
-        return "observed", []
-    if direct_confidence is not None:
-        return "uncertain", ["alignment_ambiguous_or_medium"]
-    if trip_service_observation_class == "matching_failure":
-        return "uncertain", ["unreliable_trip_assignment"]
-    if stop_service_class == "request":
-        return "skipped_optional", []
-    return "missed", []
-
-
 def _quoted(path: Path) -> str:
     return str(path).replace("'", "''")
 

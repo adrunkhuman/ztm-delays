@@ -1,4 +1,4 @@
-"""Day types, Polish public holidays and time bands, matching the warehouse definitions.
+"""Polish public holidays and hour bands, matching the warehouse definitions.
 
 Holidays mirror dbt/models/marts/dim_date.sql, which labelled the training data.
 """
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-WEEKDAY, SATURDAY, SUNDAY_HOLIDAY = 0, 1, 2
 HOUR_BAND_EDGES = (6, 10, 14, 19)  # hour bands 0..4 for recent-conditions features
 
 
@@ -40,20 +39,3 @@ def holiday_dates(start: date, end: date) -> list[date]:
     """Holidays within [start, end]."""
     found = set().union(*(holidays(year) for year in range(start.year, end.year + 1)))
     return sorted(d for d in found if start <= d <= end)
-
-
-def day_type(day: date, holiday: bool) -> int:
-    """Weekday, Saturday, or Sunday/holiday."""
-    if holiday or day.isoweekday() == 7:
-        return SUNDAY_HOLIDAY
-    return SATURDAY if day.isoweekday() == 6 else WEEKDAY
-
-
-def time_band(hour: int, weekday: bool) -> str:
-    """Bands used as the fallback when an hour lacks calibration data."""
-    hour %= 24
-    if hour >= 23 or hour < 5:
-        return "night"
-    if weekday and hour in {7, 8, 15, 16, 17}:
-        return "peak"
-    return "other"
