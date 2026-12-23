@@ -552,3 +552,86 @@ def test_destination_loop_falls_back_to_first_arrival_when_second_blocks_next_tr
     assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
     assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
     assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=18)
+
+
+def test_overlapping_terminal_loop_handles_origin_side_approach_and_departure() -> None:
+    # Line 208 geometry: destination at 21.0000, passenger origin 110 m east at 21.0016 (<= 250 m).
+    # At 21.0040 (~275 m from dest, ~165 m from origin), state is "origin" immediately before "outside"
+    # on departure and immediately before "origin_destination" on return.
+    first = {
+        **_course("loop-1", 1, line="208"),
+        "origin_lon": 21.0016,
+        "destination_lon": 21.0000,
+    }
+    second = {
+        **_course("loop-2", 2, line="208"),
+        "origin_lon": 21.0016,
+        "destination_lon": 21.0000,
+    }
+    pings = [
+        # Trip 1: sit at destination/origin_destination (t=-1..0), depart east via origin (t=1) -> outside (t=2..13),
+        # return from east via origin (t=14) -> origin_destination (t=15..19).
+        _ping(-1, 0.0000, line="208"),
+        _ping(0, 0.0016, line="208"),
+        _ping(1, 0.0040, line="208"),
+        _ping(2, 0.0100, line="208"),
+        _ping(13, 0.0100, line="208"),
+        _ping(14, 0.0040, line="208"),
+        _ping(15, 0.0000, line="208"),
+        _ping(19, 0.0016, line="208"),
+        # Trip 2: depart east via origin (t=20) -> outside (t=21..33),
+        # return via origin (t=34) -> origin_destination (t=35).
+        _ping(20, 0.0040, line="208"),
+        _ping(21, 0.0100, line="208"),
+        _ping(33, 0.0100, line="208"),
+        _ping(34, 0.0040, line="208"),
+        _ping(35, 0.0000, line="208"),
+    ]
+    evidence = _evidence(first, pings) + _evidence(second, pings)
+    candidates = [item for item in _evidence(first, pings) if item["candidate_kind"] == "candidate"]
+    assert len(candidates) == 2
+    # Preceding shared-terminal stay is retained in source_ping_start_time so stop alignment sees origin at t=0.
+    assert candidates[0]["origin_event_time"] == BASE - timedelta(minutes=1)
+    assert candidates[0]["departure_event_time"] == BASE + timedelta(minutes=2)
+    assert candidates[0]["destination_event_time"] == BASE + timedelta(minutes=15)
+
+    outcomes = settle_duty([first, second], evidence)
+    assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
+    assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
+    assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=21)
+    assert outcomes[1]["ownership_interval_end_time"] == BASE + timedelta(minutes=35)
+
+
+def test_overlapping_terminal_loop_handles_destination_side_departure() -> None:
+    # Origin at 21.0016, destination at 21.0000; vehicle leaves west via destination-only slice (-0.0025).
+    course = {**_course("west-loop", 1, line="208"), "origin_lon": 21.0016, "destination_lon": 21.0000}
+    pings = [
+        _ping(0, 0.0000, line="208"),
+        _ping(1, -0.0025, line="208"),
+        _ping(2, -0.0100, line="208"),
+        _ping(13, -0.0100, line="208"),
+        _ping(14, 0.0040, line="208"),
+        _ping(15, 0.0000, line="208"),
+    ]
+    outcome = settle_duty([course], _evidence(course, pings))[0]
+
+    assert outcome["execution_status"] == "executed"
+    assert outcome["ownership_interval_start_time"] == BASE + timedelta(minutes=2)
+    assert outcome["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
+
+
+def test_overlapping_terminal_loop_still_aborts_on_origin_dwell_without_destination() -> None:
+    course = {**_course("short-loop", 1, line="208"), "origin_lon": 21.0016, "destination_lon": 21.0000}
+    # Returns to origin-only slice for 7 min (> MAX_REVISIT_DWELL_SECONDS) before entering origin_destination.
+    pings = [
+        _ping(0, 0.0000, line="208"),
+        _ping(1, 0.0040, line="208"),
+        _ping(2, 0.0100, line="208"),
+        _ping(8, 0.0040, line="208"),
+        _ping(10, 0.0040, line="208"),
+        _ping(12, 0.0040, line="208"),
+        _ping(15, 0.0040, line="208"),
+        _ping(16, 0.0000, line="208"),
+    ]
+    candidates = [item for item in _evidence(course, pings) if item["candidate_kind"] == "candidate"]
+    assert candidates == []
