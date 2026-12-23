@@ -52,7 +52,20 @@ REQUIRED = {
 }
 MAX_GTFS_UNCOMPRESSED_BYTES = 640 * 1024 * 1024
 MAX_GTFS_ROWS = 1_800_000
+ENDPOINT_SLICE_TOLERANCE_METERS = 15.0
 SNAPSHOT_ID_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z_([0-9a-f]{12})$")
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeRevisitQuery:
+    """Endpoint coordinates and technical-leg trim flags for one shape revisit check."""
+
+    origin_lat: float
+    origin_lon: float
+    destination_lat: float
+    destination_lon: float
+    trim_origin: bool = False
+    trim_destination: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,32 +451,63 @@ def chain_id(snapshot_id: str, service_date: date, source: str, source_id: str) 
     return hashlib.md5(value.encode(), usedforsecurity=False).hexdigest()
 
 
+def _slice_shape_to_endpoints(
+    coords: list[tuple[float, float]], query: ShapeRevisitQuery
+) -> list[tuple[float, float]]:
+    """Trim technical prefix/suffix legs before counting passenger terminal revisits."""
+    if not coords or (not query.trim_origin and not query.trim_destination):
+        return coords
+    start = 0
+    if query.trim_origin:
+        origin_distances = [_distance_meters(lat, lon, query.origin_lat, query.origin_lon) for lat, lon in coords]
+        min_origin = min(origin_distances)
+        if min_origin <= TERMINAL_RADIUS_METERS:
+            threshold = min_origin + ENDPOINT_SLICE_TOLERANCE_METERS
+            start = next(index for index, distance in enumerate(origin_distances) if distance <= threshold)
+    end = len(coords) - 1
+    if query.trim_destination and start < end:
+        destination_distances = [
+            _distance_meters(lat, lon, query.destination_lat, query.destination_lon) for lat, lon in coords[start:]
+        ]
+        min_destination = min(destination_distances)
+        if min_destination <= TERMINAL_RADIUS_METERS:
+            threshold = min_destination + ENDPOINT_SLICE_TOLERANCE_METERS
+            end = start + max(index for index, distance in enumerate(destination_distances) if distance <= threshold)
+    if start >= end:
+        return coords
+    return coords[start : end + 1]
+
+
 def _evaluate_shape_revisits(
     shape_id: str,
     points: list[tuple[int, float, float]],
-    endpoints: set[tuple[float, float, float, float]],
-    results: dict[tuple[str, float, float, float, float], tuple[int, int]],
+    endpoints: set[ShapeRevisitQuery],
+    results: dict[tuple[str, ShapeRevisitQuery], tuple[int, int]],
 ) -> None:
     points.sort(key=lambda item: item[0])
     coords = [(lat, lon) for _, lat, lon in points]
-    for origin_lat, origin_lon, destination_lat, destination_lon in endpoints:
-        key = (shape_id, origin_lat, origin_lon, destination_lat, destination_lon)
-        if _distance_meters(origin_lat, origin_lon, destination_lat, destination_lon) <= TERMINAL_RADIUS_METERS:
+    for query in endpoints:
+        key = (shape_id, query)
+        if (
+            _distance_meters(query.origin_lat, query.origin_lon, query.destination_lat, query.destination_lon)
+            <= TERMINAL_RADIUS_METERS
+        ):
             results[key] = (0, 0)
         else:
+            scoped = _slice_shape_to_endpoints(coords, query)
             results[key] = (
-                count_terminal_revisits(coords, origin_lat, origin_lon),
-                count_terminal_revisits(coords, destination_lat, destination_lon),
+                count_terminal_revisits(scoped, query.origin_lat, query.origin_lon),
+                count_terminal_revisits(scoped, query.destination_lat, query.destination_lon),
             )
 
 
 def shape_terminal_revisits(
-    path: Path, queries_by_shape: dict[str, set[tuple[float, float, float, float]]]
-) -> dict[tuple[str, float, float, float, float], tuple[int, int]]:
+    path: Path, queries_by_shape: dict[str, set[ShapeRevisitQuery]]
+) -> dict[tuple[str, ShapeRevisitQuery], tuple[int, int]]:
     """Stream shapes.txt to count scheduled origin and destination terminal revisits."""
     if not queries_by_shape:
         return {}
-    results: dict[tuple[str, float, float, float, float], tuple[int, int]] = {}
+    results: dict[tuple[str, ShapeRevisitQuery], tuple[int, int]] = {}
     flushed: set[str] = set()
     out_of_order: set[str] = set()
     with zipfile.ZipFile(path) as archive:

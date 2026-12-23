@@ -33,7 +33,7 @@ from ztm_matcher.config import RunConfig
 from ztm_matcher.errors import fail
 from ztm_matcher.facts import build_facts
 from ztm_matcher.gps import discover, hourly_counts, normalize
-from ztm_matcher.gtfs import Snapshot, load, select, shape_terminal_revisits
+from ztm_matcher.gtfs import ShapeRevisitQuery, Snapshot, load, select, shape_terminal_revisits
 from ztm_matcher.schemas import (
     DUTY_EXECUTION_SCHEMA,
     EXECUTION_SCHEMA_VERSION,
@@ -706,7 +706,15 @@ class ReconstructionRun:
                     arg_max(stop_lat, stop_sequence)
                         filter (where endpoint_eligible and stop_lat is not null) as destination_lat,
                     arg_max(stop_lon, stop_sequence)
-                        filter (where endpoint_eligible and stop_lon is not null) as destination_lon
+                        filter (where endpoint_eligible and stop_lon is not null) as destination_lon,
+                    min(stop_sequence)
+                        filter (where endpoint_eligible and stop_lat is not null) as first_endpoint_stop_sequence,
+                    max(stop_sequence)
+                        filter (where endpoint_eligible and stop_lat is not null) as last_endpoint_stop_sequence,
+                    min(stop_sequence) < min(stop_sequence)
+                        filter (where endpoint_eligible and stop_lat is not null) as has_technical_prefix,
+                    max(stop_sequence) > max(stop_sequence)
+                        filter (where endpoint_eligible and stop_lat is not null) as has_technical_suffix
                 from course_stops
                 group by all
                 order by service_date, duty_chain_id, trip_order, trip_id
@@ -726,31 +734,73 @@ class ReconstructionRun:
         output_sql = _quoted_path(output_path)
         distinct_courses = connection.execute(
             f"""
-            select distinct trip_id, shape_id, origin_lat, origin_lon, destination_lat, destination_lon
+            select distinct trip_id, shape_id, origin_lat, origin_lon, destination_lat, destination_lon,
+                first_endpoint_stop_sequence, last_endpoint_stop_sequence,
+                coalesce(has_technical_prefix, false) as has_technical_prefix,
+                coalesce(has_technical_suffix, false) as has_technical_suffix
             from read_parquet('{source_sql}')
             where origin_lat is not null and origin_lon is not null
               and destination_lat is not null and destination_lon is not null
             """
         ).fetchall()
-        queries_by_shape: dict[str, set[tuple[float, float, float, float]]] = {}
-        for _, shape_id, origin_lat, origin_lon, destination_lat, destination_lon in distinct_courses:
+        queries_by_shape: dict[str, set[ShapeRevisitQuery]] = {}
+        for (
+            _,
+            shape_id,
+            origin_lat,
+            origin_lon,
+            destination_lat,
+            destination_lon,
+            _,
+            _,
+            has_prefix,
+            has_suffix,
+        ) in distinct_courses:
             if shape_id:
                 queries_by_shape.setdefault(str(shape_id), set()).add(
-                    (float(origin_lat), float(origin_lon), float(destination_lat), float(destination_lon))
+                    ShapeRevisitQuery(
+                        float(origin_lat),
+                        float(origin_lon),
+                        float(destination_lat),
+                        float(destination_lon),
+                        trim_origin=bool(has_prefix),
+                        trim_destination=bool(has_suffix),
+                    )
                 )
         shape_revisits = shape_terminal_revisits(self.config.gtfs_zip, queries_by_shape)
         revisit_rows: list[dict[str, Any]] = []
-        for trip_id, shape_id, origin_lat, origin_lon, destination_lat, destination_lon in distinct_courses:
+        for (
+            trip_id,
+            shape_id,
+            origin_lat,
+            origin_lon,
+            destination_lat,
+            destination_lon,
+            first_seq,
+            last_seq,
+            has_prefix,
+            has_suffix,
+        ) in distinct_courses:
             o_lat, o_lon = float(origin_lat), float(origin_lon)
             d_lat, d_lon = float(destination_lat), float(destination_lon)
             if _distance_meters(o_lat, o_lon, d_lat, d_lon) <= TERMINAL_RADIUS_METERS:
                 origin_rev, destination_rev = 0, 0
             else:
-                shape_o, shape_d = shape_revisits.get((str(shape_id or ""), o_lat, o_lon, d_lat, d_lon), (0, 0))
+                query = ShapeRevisitQuery(
+                    o_lat,
+                    o_lon,
+                    d_lat,
+                    d_lon,
+                    trim_origin=bool(has_prefix),
+                    trim_destination=bool(has_suffix),
+                )
+                shape_o, shape_d = shape_revisits.get((str(shape_id or ""), query), (0, 0))
                 stop_coords = [
                     (snapshot.stops[item.stop_id].stop_lat, snapshot.stops[item.stop_id].stop_lon)
                     for item in sorted(snapshot.stop_times.get(str(trip_id), []), key=lambda row: row.stop_sequence)
                     if item.stop_id in snapshot.stops
+                    and (first_seq is None or item.stop_sequence >= int(first_seq))
+                    and (last_seq is None or item.stop_sequence <= int(last_seq))
                 ]
                 origin_rev = max(shape_o, count_terminal_revisits(stop_coords, o_lat, o_lon))
                 destination_rev = max(shape_d, count_terminal_revisits(stop_coords, d_lat, d_lon))
@@ -762,6 +812,8 @@ class ReconstructionRun:
                         "origin_lon": o_lon,
                         "destination_lat": d_lat,
                         "destination_lon": d_lon,
+                        "first_endpoint_stop_sequence": None if first_seq is None else int(first_seq),
+                        "last_endpoint_stop_sequence": None if last_seq is None else int(last_seq),
                         "origin_revisits": origin_rev,
                         "destination_revisits": destination_rev,
                     }
@@ -773,6 +825,8 @@ class ReconstructionRun:
                 pa.field("origin_lon", pa.float64()),
                 pa.field("destination_lat", pa.float64()),
                 pa.field("destination_lon", pa.float64()),
+                pa.field("first_endpoint_stop_sequence", pa.int64()),
+                pa.field("last_endpoint_stop_sequence", pa.int64()),
                 pa.field("origin_revisits", pa.int64()),
                 pa.field("destination_revisits", pa.int64()),
             ]
@@ -783,7 +837,10 @@ class ReconstructionRun:
             connection.execute(
                 f"""
                 copy (
-                    select courses.*,
+                    select courses.* exclude (
+                            first_endpoint_stop_sequence, last_endpoint_stop_sequence,
+                            has_technical_prefix, has_technical_suffix
+                        ),
                         coalesce(rev.origin_revisits, 0) as origin_revisits,
                         coalesce(rev.destination_revisits, 0) as destination_revisits
                     from read_parquet('{source_sql}') as courses
@@ -793,6 +850,8 @@ class ReconstructionRun:
                         and courses.origin_lon = rev.origin_lon
                         and courses.destination_lat = rev.destination_lat
                         and courses.destination_lon = rev.destination_lon
+                        and courses.first_endpoint_stop_sequence is not distinct from rev.first_endpoint_stop_sequence
+                        and courses.last_endpoint_stop_sequence is not distinct from rev.last_endpoint_stop_sequence
                     order by courses.service_date, courses.duty_chain_id, courses.trip_order, courses.trip_id
                 ) to '{output_sql}' (format parquet, compression zstd)
                 """

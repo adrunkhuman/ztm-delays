@@ -1925,3 +1925,122 @@ def test_rejects_noncanonical_snapshot_identity(tmp_path: Path) -> None:
     _gtfs(zip_path)
     with pytest.raises(MatcherError, match="canonical timestamp_hash"):
         load(zip_path, "wrong-snapshot")
+
+
+def test_technical_suffix_turnaround_does_not_extend_destination_into_layover(tmp_path: Path) -> None:
+    root, zip_path, output = tmp_path / "gps", tmp_path / "snapshot.zip", tmp_path / "output"
+    tables = {
+        "trips.txt": [
+            [
+                "trip_id",
+                "route_id",
+                "service_id",
+                "trip_headsign",
+                "direction_id",
+                "block_id",
+                "block_short_name",
+                "shape_id",
+            ],
+            ["outbound", "105", "svc", "Dest", "0", "block-105", "0004", "s-out"],
+            ["inbound", "105", "svc", "Orig", "1", "block-105", "0004", "s-in"],
+        ],
+        "stop_times.txt": [
+            ["trip_id", "stop_id", "stop_sequence", "arrival_time", "departure_time", "pickup_type", "drop_off_type"],
+            ["outbound", "100001", "1", "10:00:00", "10:00:00", "0", "0"],
+            ["outbound", "100002", "2", "10:10:00", "10:10:00", "0", "0"],
+            ["outbound", "100003", "3", "10:15:00", "10:15:00", "0", "0"],
+            # Technical suffix layover bay 160 m past passenger terminus (100003).
+            ["outbound", "100004", "4", "10:17:00", "10:17:00", "1", "1"],
+            ["inbound", "100004", "1", "10:28:00", "10:28:00", "1", "1"],
+            ["inbound", "100003", "2", "10:29:00", "10:29:00", "0", "0"],
+            ["inbound", "100001", "3", "10:40:00", "10:40:00", "0", "0"],
+        ],
+        "stops.txt": [
+            ["stop_id", "stop_name", "stop_code", "stop_lat", "stop_lon", "zone_id", "stop_name_stem", "town_name"],
+            ["100001", "Orig", "1", "52.2000", "21.0000", "1", "Orig", "Warszawa"],
+            ["100002", "Mid", "2", "52.2000", "21.0100", "1", "Mid", "Warszawa"],
+            ["100003", "Dest", "3", "52.2000", "21.0200", "1", "Dest", "Warszawa"],
+            ["100004", "Layover", "4", "52.2000", "21.0223", "1", "Dest", "Warszawa"],
+        ],
+        "shapes.txt": [
+            ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
+            # Shape passes passenger destination (21.0200), then loops 330 m out (21.0248) to technical bay (21.0223).
+            ["s-out", "52.2000", "21.0000", "1"],
+            ["s-out", "52.2000", "21.0100", "2"],
+            ["s-out", "52.2000", "21.0200", "3"],
+            ["s-out", "52.2000", "21.0248", "4"],
+            ["s-out", "52.2000", "21.0223", "5"],
+            # Return starts at technical bay (21.0223), loops 330 m out (21.0248) before passenger origin (21.0200).
+            ["s-in", "52.2000", "21.0223", "1"],
+            ["s-in", "52.2000", "21.0248", "2"],
+            ["s-in", "52.2000", "21.0200", "3"],
+            ["s-in", "52.2000", "21.0100", "4"],
+            ["s-in", "52.2000", "21.0000", "5"],
+        ],
+        "routes.txt": [["route_id", "route_short_name", "route_type"], ["105", "105", "3"]],
+        "calendar_dates.txt": [
+            ["service_id", "date", "exception_type"],
+            ["svc", "20260114", "1"],
+            ["svc", "20260115", "1"],
+        ],
+    }
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        for name, rows in tables.items():
+            stream = io.StringIO()
+            csv.writer(stream).writerows(rows)
+            archive.writestr(name, stream.getvalue())
+
+    # Warsaw is UTC+1 in January: 10:00 local = 09:00 UTC.
+    base = datetime(2026, 1, 15, 9, 0, tzinfo=UTC)
+
+    def ping(lon: float, minutes: float) -> dict[str, object]:
+        gps_time = base + timedelta(minutes=minutes)
+        return _row(Lines="105", Brigade="4", Lat=52.2, Lon=lon, Time=gps_time, ingested_at=gps_time)
+
+    pings = [
+        # Outbound trip: departs 10:00, mid 10:10, reaches passenger destination 100003 on time at 10:15.
+        ping(21.0000, -1),
+        ping(21.0000, 0),
+        ping(21.0040, 2),
+        ping(21.0060, 5),
+        ping(21.0080, 8),
+        ping(21.0100, 10),
+        ping(21.0150, 12),
+        ping(21.0180, 14),
+        ping(21.0200, 15),
+        ping(21.0200, 15.5),
+        # Post-terminus turnaround around the block (>250 m) into technical layover bay (160 m from 100003).
+        ping(21.0248, 17),
+        ping(21.0248, 18),
+        ping(21.0223, 20),
+        ping(21.0223, 22),
+        ping(21.0223, 24),
+        ping(21.0223, 26),
+        ping(21.0223, 27),
+        # Next trip departs past 100003 at 10:29 -> 10:40.
+        ping(21.0200, 29),
+        ping(21.0150, 31),
+        ping(21.0100, 34),
+        ping(21.0050, 37),
+        ping(21.0000, 40),
+        ping(21.0000, 40.5),
+    ]
+    _gps(root, pings)
+    config = RunConfig(
+        date(2026, 1, 15),
+        "synthetic",
+        root,
+        zip_path,
+        output,
+        output / "metrics.json",
+        include_prior_gps=False,
+        allow_missing_hours=True,
+    )
+    with ReconstructionRun(config) as run:
+        run.prepare()
+
+    facts = {row["trip_id"]: row for row in pq.read_table(output / "reconstruction_trip_facts.parquet").to_pylist()}
+    assert facts["outbound"]["trip_quality"] == "complete"
+    assert abs(facts["outbound"]["end_delay_seconds"]) <= 60
+    assert facts["inbound"]["trip_quality"] == "complete"
+    assert abs(facts["inbound"]["start_delay_seconds"]) <= 60

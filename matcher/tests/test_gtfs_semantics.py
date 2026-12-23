@@ -6,7 +6,7 @@ import zipfile
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from ztm_matcher.gtfs import Snapshot, StopTime, Trip, load, select, shape_terminal_revisits
+from ztm_matcher.gtfs import ShapeRevisitQuery, Snapshot, StopTime, Trip, load, select, shape_terminal_revisits
 from ztm_matcher.semantics import _is_technical_trip, duties, iter_stop_semantics
 
 
@@ -192,14 +192,70 @@ def test_shape_terminal_revisits_handles_contiguous_interleaved_and_circular_sha
         csv.writer(buf).writerows(rows)
         archive.writestr("shapes.txt", buf.getvalue())
 
+    loop_o = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.02)
+    circular = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.0)
+    loop_d = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.02)
     result = shape_terminal_revisits(
         zip_path,
         {
-            "loop-o": {(52.0, 21.0, 52.0, 21.02), (52.0, 21.0, 52.0, 21.0)},
-            "loop-d": {(52.0, 21.0, 52.0, 21.02)},
+            "loop-o": {loop_o, circular},
+            "loop-d": {loop_d},
         },
     )
 
-    assert result[("loop-o", 52.0, 21.0, 52.0, 21.02)] == (1, 0)
-    assert result[("loop-o", 52.0, 21.0, 52.0, 21.0)] == (0, 0)
-    assert result[("loop-d", 52.0, 21.0, 52.0, 21.02)] == (0, 1)
+    assert result[("loop-o", loop_o)] == (1, 0)
+    assert result[("loop-o", circular)] == (0, 0)
+    assert result[("loop-d", loop_d)] == (0, 1)
+
+
+def test_shape_terminal_revisits_trims_technical_prefix_and_suffix_turnarounds(tmp_path: Path) -> None:
+    zip_path = tmp_path / "shapes.zip"
+    rows = [
+        ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
+        # Technical prefix turnaround (line 518/500 pattern): starts 235 m from passenger origin (21.000),
+        # loops out to 335 m, passes origin once, and proceeds cleanly to destination (21.020).
+        ["tech-pre", "52.0", "20.9966", "1"],
+        ["tech-pre", "52.0", "20.9951", "2"],
+        ["tech-pre", "52.0", "21.0000", "3"],
+        ["tech-pre", "52.0", "21.0100", "4"],
+        ["tech-pre", "52.0", "21.0200", "5"],
+        # Technical suffix turnaround (line 105/181 pattern): reaches passenger destination (21.020),
+        # then swings 330 m around the block to a layover bay 160 m away (21.0223).
+        ["tech-suf", "52.0", "21.0000", "1"],
+        ["tech-suf", "52.0", "21.0100", "2"],
+        ["tech-suf", "52.0", "21.0200", "3"],
+        ["tech-suf", "52.0", "21.0248", "4"],
+        ["tech-suf", "52.0", "21.0223", "5"],
+        # Genuine passenger destination loop followed by a technical suffix turnaround:
+        # passes destination on approach, loops out during passenger service, reaches destination,
+        # then loops again to the technical bay. Trimming keeps the passenger loop (1) and drops the suffix.
+        ["loop-and-suf", "52.0", "21.0000", "1"],
+        ["loop-and-suf", "52.0", "21.0198", "2"],
+        ["loop-and-suf", "52.0", "21.0260", "3"],
+        ["loop-and-suf", "52.0", "21.0200", "4"],
+        ["loop-and-suf", "52.0", "21.0255", "5"],
+        ["loop-and-suf", "52.0", "21.0223", "6"],
+    ]
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        buf = io.StringIO()
+        csv.writer(buf).writerows(rows)
+        archive.writestr("shapes.txt", buf.getvalue())
+
+    untrimmed = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.02)
+    trimmed_pre = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.02, trim_origin=True)
+    trimmed_suf = ShapeRevisitQuery(52.0, 21.0, 52.0, 21.02, trim_destination=True)
+    result = shape_terminal_revisits(
+        zip_path,
+        {
+            "tech-pre": {untrimmed, trimmed_pre},
+            "tech-suf": {untrimmed, trimmed_suf},
+            "loop-and-suf": {untrimmed, trimmed_suf},
+        },
+    )
+
+    assert result[("tech-pre", untrimmed)] == (1, 0)
+    assert result[("tech-pre", trimmed_pre)] == (0, 0)
+    assert result[("tech-suf", untrimmed)] == (0, 1)
+    assert result[("tech-suf", trimmed_suf)] == (0, 0)
+    assert result[("loop-and-suf", untrimmed)] == (0, 2)
+    assert result[("loop-and-suf", trimmed_suf)] == (0, 1)
