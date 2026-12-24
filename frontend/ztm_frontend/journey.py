@@ -46,6 +46,8 @@ PROFILE_WINDOW_S = 30 * 60  # plan()'s first departure window and the least of a
 WINDOW_EVENTS = 1500  # most departures a window runs; around a busy stop that can be under 30 min
 WINDOW_SLACK = 1.25  # a further window covers the journeys still missing at the rate seen so far, plus this
 PROFILE_SPAN_S = 8 * 3600  # plan() looks no further past the requested time
+# A query starting before midnight can depart up to PROFILE_SPAN_S into the next day and ride MAX_JOURNEY_S farther.
+NEXT_DAY_HORIZON_S = PROFILE_SPAN_S + MAX_JOURNEY_S
 WARM_DAYS = 3
 CACHED_DAYS = WARM_DAYS + 1
 WALK_PERMISSION_WORDS = 32_768  # bound cached permission masks by their 64-bit words (at least one per entry)
@@ -168,20 +170,21 @@ class Network:
     """Compact per-stop timing columns and per-pattern boarding indexes; no all-pairs matrix."""
 
     def __init__(self, connection: duckdb.DuckDBPyConnection, day: date) -> None:
-        """Load this service day and the previous day's trips still running after midnight."""
+        """Load this service day, previous-day trips past midnight, and next-day trips within the horizon."""
         build = connection.execute("select build_id from planner_metadata limit 1").fetchone()
         self.build_id = str(build[0]) if build else ""
         self.live: object | None = None  # live.Matcher, created on first use and dying with the network
         # A patched copy's base network (weak) and native row patches, until its native copy is prepared.
         self.patch_source: tuple[weakref.ref[Network], list[tuple[int, int, int, int, int]]] | None = None
         self.live_view: object | None = None  # live_times state for the latest feed object
+        days = [day - timedelta(days=1), day, day + timedelta(days=1)]
         stops = connection.execute(
             """
             select distinct s.stop_id, s.stop_group_id
             from planner_stop s join planner_trip t using (trip_key)
-            where t.service_date in (?::date, ?::date) order by s.stop_id
+            where t.service_date in (?::date, ?::date, ?::date) order by s.stop_id
             """,
-            [day, day - timedelta(days=1)],
+            days,
         ).fetchall()
         self.stop_ids = [s for s, _ in stops]
         self.stop_index = {s: i for i, s in enumerate(self.stop_ids)}
@@ -209,10 +212,10 @@ class Network:
             select p.stop_id, p.lat, p.lon, bool_or(t.mode in ('metro', 'rail'))
             from planner_stop_post p join planner_stop s using (stop_id)
             join planner_trip t using (trip_key)
-            where t.service_date in (?::date, ?::date)
+            where t.service_date in (?::date, ?::date, ?::date)
             group by p.stop_id, p.lat, p.lon
             """,
-            [day, day - timedelta(days=1)],
+            [day - timedelta(days=1), day, day + timedelta(days=1)],
         ).fetchall()
 
     def _load_ranges(self, connection: duckdb.DuckDBPyConnection) -> None:
@@ -236,8 +239,9 @@ class Network:
                 select s.*, t.mode, isodow(t.service_date) <= 5 as weekday,
                     s.scheduled_sod + {DAY_SECONDS} * (t.service_date - ?::date) as sched
                 from planner_stop s join planner_trip t using (trip_key)
-                where t.service_date in (?::date, ?::date)
+                where t.service_date in (?::date, ?::date, ?::date)
                 qualify max(sched) over (partition by s.trip_key) >= 0
+                  and min(sched) over (partition by s.trip_key) < {DAY_SECONDS + NEXT_DAY_HORIZON_S}
             )
             select trip_key, mode, weekday, stop_id, stop_sequence,
                 coalesce(sched + leave_by_offset_s, {NO_BOARD}), sched - scheduled_sod + expected_sod,
@@ -246,7 +250,7 @@ class Network:
                 (scheduled_sod // 3600) % 24, can_alight, sched, coalesce(shape_dist_m, -1)
             from ev order by trip_key, stop_sequence
             """,  # noqa: S608 - only integer constants; dates are bound parameters
-            [day, day, day - timedelta(days=1)],
+            [day, day - timedelta(days=1), day, day + timedelta(days=1)],
         )
         # Stream sorted rows: ordered list aggregates consume gigabytes on a full
         # day, while this retains Python copies of only one batch and one trip.
@@ -521,8 +525,8 @@ def _trip_meta(connection: duckdb.DuckDBPyConnection, day: date) -> dict[int, tu
         key: (mode, line, brigade, duty, shape)
         for key, mode, line, brigade, duty, shape in connection.execute(
             "select trip_key, mode, line, brigade, duty_id, shape_id from planner_trip "
-            "where service_date in (?::date, ?::date)",
-            [day, day - timedelta(days=1)],
+            "where service_date in (?::date, ?::date, ?::date)",
+            [day - timedelta(days=1), day, day + timedelta(days=1)],
         ).fetchall()
     }
 

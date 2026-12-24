@@ -568,6 +568,9 @@ def get_page(
         start, end = _router_endpoint(origin), _router_endpoint(destination)
         if start != end:
             results, later = search(path, start, end, day, after, now)
+    next_day = day + timedelta(days=1)
+    later_date = next_day if later is not None and later >= DAY_SECONDS and next_day in dates else None
+    later_time = clock(later) if later is not None and (later < DAY_SECONDS or later_date is not None) else None
     return {
         "dates": dates,
         "today": today,
@@ -578,7 +581,8 @@ def get_page(
         "endpoint_args": endpoint_args,
         "results": results,
         "earlier_time": clock(earlier_after(after)) if after > 0 and results else None,
-        "later_time": clock(later) if later is not None and later < DAY_SECONDS else None,
+        "later_time": later_time,
+        "later_date": later_date,
         "searched": any(args.get(key) for key in ("from", "q_from", "to", "q_to"))
         or any(key in args for key in ("from_lat", "from_lon", "to_lat", "to_lon")),
     }

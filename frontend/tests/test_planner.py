@@ -654,3 +654,60 @@ def test_date_picker_starts_today(tmp_path: Path) -> None:
         DAY,
         DAY + timedelta(days=1),
     ]
+
+
+def test_late_evening_search_wraps_to_next_day_and_advances_later_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "planner.duckdb"
+    _write_artifact(path)
+    next_day = DAY + timedelta(days=1)
+    with duckdb.connect(str(path)) as connection:
+        connection.execute(
+            """
+            insert into planner_trip values
+                (901, ?, 'bus', 'N01', 'Metro Marymont', null, null, null),
+                (902, ?, 'bus', 'N01', 'Metro Marymont', null, null, null)
+            """,
+            [next_day, next_day],
+        )
+        connection.execute(
+            """
+            insert into planner_stop values
+                (901, 0, '100101', '1001', 'Nowodwory', 600, 0, 60, -60, 0.0, 600, false, null),
+                (901, 1, '200201', '2002', 'Metro Marymont', 1500, 0, 60, null, 900.0, 1500, true, null),
+                (902, 0, '100101', '1001', 'Nowodwory', 2400, 0, 60, -60, 0.0, 2400, false, null),
+                (902, 1, '200201', '2002', 'Metro Marymont', 3300, 0, 60, null, 900.0, 3300, true, null)
+            """
+        )
+
+    page = planner.get_page(path, {"date": str(DAY), "time": "23:30", "from": "1001", "to": "2002"}, DAY, 0)
+    assert [planner.clock(card["leave_by"]) for card in page["results"]] == ["00:09", "00:39"]
+    assert page["later_date"] == next_day
+    assert page["later_time"] == "00:40"
+    stops = planner.trip_stops(path, 901, 0, 1, DAY)
+    assert [planner.clock(stop["expected"]) for stop in stops] == ["00:10", "00:25"]
+
+    # On the last published date there is no day + 1, so later_time stays None past midnight.
+    last_page = planner.get_page(path, {"date": str(next_day), "time": "23:30", "from": "1001", "to": "2002"}, DAY, 0)
+    assert last_page["results"] == []
+    assert last_page["later_date"] is None
+    assert last_page["later_time"] is None
+
+    # Rendered HTML link points to next_day when later_date crosses midnight.
+    client = _client(tmp_path / "web", monkeypatch)
+    with duckdb.connect(str(tmp_path / "web" / "planner" / "planner.duckdb")) as connection:
+        connection.execute(
+            "insert into planner_trip values (901, ?, 'bus', 'N01', 'Metro Marymont', null, null, null)",
+            [next_day],
+        )
+        connection.execute(
+            """
+            insert into planner_stop values
+                (901, 0, '100101', '1001', 'Nowodwory', 600, 0, 60, -60, 0.0, 600, false, null),
+                (901, 1, '200201', '2002', 'Metro Marymont', 1500, 0, 60, null, 900.0, 1500, true, null)
+            """
+        )
+    html = client.get(f"/planner?date={DAY}&time=23:30&from=1001&to=2002").get_data(as_text=True)
+    assert f"date={next_day}" in html
+    assert "time=00:10" in html

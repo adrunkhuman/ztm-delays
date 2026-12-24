@@ -96,7 +96,7 @@ def test_first_check_warms_three_warsaw_days_sequentially_and_native_metadata(
     assert native.call_args_list == [call(net) for net in nets]
     for key, net in enumerate(nets, start=1):
         assert net.build_id == "old"
-        assert set(net.trip_index) == {key}
+        assert set(net.trip_index) == {key, key + 1}
         assert net.search("O", "D", 0)[0].legs[0].trip_key == key
         journey.prepare(net)
     assert native.call_count == 3  # Neither searches nor repeat preparation rebuild the native metadata.
@@ -210,7 +210,7 @@ def test_atomic_replacement_is_detected_with_preserved_mtime_and_size(
 
     nets = [args.args[0] for args in prepare.call_args_list]
     assert [net.build_id for net in nets] == ["new"] * 3
-    assert [set(net.trip_index) for net in nets] == [{11}, {12}, {13}]
+    assert [set(net.trip_index) for net in nets] == [{11, 12}, {12, 13}, {13, 14}]
     live_view.assert_called_once_with(path, nets[0], DAY, NOW)
 
 
@@ -236,7 +236,7 @@ def test_warsaw_date_rollover_warms_new_horizon_and_reuses_overlapping_days(
     assert network.call_args_list == [call(path, day + timedelta(days=1)) for day in DAYS]
     nets = [args.args[0] for args in prepare.call_args_list]
     assert nets[:2] == overlapping
-    assert set(nets[2].trip_index) == {4}
+    assert set(nets[2].trip_index) == {4, 5}
     build.assert_called_once()
     live_view.assert_called_once_with(path, nets[0], DAY + timedelta(days=1), tomorrow)
 
@@ -465,7 +465,7 @@ def test_mid_pass_replacement_keeps_one_snapshot_and_tears_down_connection(
         warmer.check(NOW)
         nets = [args.args[0] for args in prepare.call_args_list]
         assert [net.build_id for net in nets] == ["old"] * 3
-        assert [set(net.trip_index) for net in nets] == [{1}, {2}, {3}]
+        assert [set(net.trip_index) for net in nets] == [{1, 2}, {2, 3}, {3, 4}]
         assert snapshots == [("old", DAY)]
     with pytest.raises(duckdb.ConnectionException, match="closed"):
         held[0].execute("select 1")
@@ -476,7 +476,7 @@ def test_mid_pass_replacement_keeps_one_snapshot_and_tears_down_connection(
 
     nets = [args.args[0] for args in prepare.call_args_list]
     assert [net.build_id for net in nets] == ["new"] * 3
-    assert [set(net.trip_index) for net in nets] == [{11}, {12}, {13}]
+    assert [set(net.trip_index) for net in nets] == [{11, 12}, {12, 13}, {13, 14}]
     assert held[1] is not held[0]
     assert snapshots[-1] == ("new", DAY)
     with pytest.raises(duckdb.ConnectionException, match="closed"):
@@ -503,7 +503,7 @@ def test_publication_warms_new_build_while_request_keeps_old_instance_open(
             assert journey.network(path, day).build_id == "old"
     nets = [args.args[0] for args in prepare.call_args_list]
     assert [net.build_id for net in nets] == ["new"] * 3
-    assert [set(net.trip_index) for net in nets] == [{11}, {12}, {13}]
+    assert [set(net.trip_index) for net in nets] == [{11, 12}, {12, 13}, {13, 14}]
     assert [journey.network(path, day) for day in DAYS] == nets
     prepare.reset_mock()
     warmer.check(NOW)
