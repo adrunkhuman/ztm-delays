@@ -27,7 +27,7 @@ import math
 import unicodedata
 from bisect import bisect_right
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ztm_frontend import journey, live, live_times, route_cache
 from ztm_frontend.db import fetch_all, fetch_one
@@ -45,6 +45,10 @@ EARLIER_STEP_SECONDS = 30 * 60
 TIMETABLE_FLAG_SECONDS = 120  # expected times at least this far from the timetable get a marker
 SUMMARY_CHANGE_WALK_MINUTES = 5  # a walk between rides needs more than this to show in the card summary
 SHORT_CHANGE_WALK_M = 100  # a shorter walk between rides is told on the boarding stop, not as its own row
+RISKY_SPREAD_SECONDS = 10 * 60  # a usual winner needs at least this late spread before rescuing safer alternatives
+MIN_LATE_SAVING_SECONDS = 8 * 60  # minimum arrive_by gain to keep a journey beaten on usual times
+TRANSFER_PENALTY_SECONDS = 3 * 60  # each extra change costs this much usual time in the reliability tradeoff
+MAX_EXTRA_WALK_SECONDS = 8 * 60  # cap extra walking when rescuing a safer alternative
 
 
 def search_key(text: str) -> str:
@@ -113,8 +117,9 @@ def search(  # noqa: PLR0913
     With now, today's trips follow the live positions when there are any (live_times.latest).
 
     The router keeps journeys that win on the late-case arrival; a journey is also dropped when another leaves
-    no earlier, with no more changes, and is expected to arrive no later (e.g. a change to the metro whose worst
-    case is better but whose usual arrival is later than staying on the bus).
+    no earlier, with no more changes, and is expected to arrive no later, unless every usual winner beating it
+    has a wide late spread and the dropped journey offers a substantially earlier conservative arrival worth
+    its usual-time, transfer and walking cost.
     """
     net = journey.network(path, day)
     current = live_times.latest(path, net, day, now) if now is not None else None
@@ -145,20 +150,92 @@ def search(  # noqa: PLR0913
     return cards, later
 
 
+class _CardMetrics(NamedTuple):
+    leave_by: int
+    changes: int
+    arrive: int
+    arrive_by: int
+    walk_s: int
+    last_trip: int | None
+
+
 def _unbeaten(found: list[journey.Journey]) -> list[journey.Journey]:
-    """Journeys no other beats on the card's leave-by minute, changes and usual arrival minute.
+    """Journeys shown to passengers, ordered by leave-by minute then usual arrival.
 
     The router's front holds every late-case winner, often a change that saves a minute only in the late case.
+    Drop journeys beaten on leave-by minute, changes and usual arrival minute, unless every usual winner that
+    beats them has a wide late spread and the candidate delivers a large late-case saving worth its extra
+    usual duration, changes and walking without an equally safe usual card leaving no earlier.
     """
-    keys = [_usual(result) for result in found]
-    return [result for result, key in zip(found, keys, strict=True) if not any(_beats(o, key) for o in keys)]
+    metrics = [_card_metrics(result) for result in found]
+    usual_keys = [(m.leave_by, m.changes, m.arrive) for m in metrics]
+    usual_indices = [i for i, key in enumerate(usual_keys) if not any(_beats(other, key) for other in usual_keys)]
+    usual = [metrics[i] for i in usual_indices]
+
+    rescued_indices = [i for i in range(len(found)) if _should_rescue(metrics[i], usual_keys[i], usual)]
+    # Drop rescued alternatives beaten by another rescued alternative without a large further late-case gain.
+    kept_rescued = [
+        i
+        for i in rescued_indices
+        if not any(
+            _beats(usual_keys[j], usual_keys[i])
+            and metrics[j].arrive_by - metrics[i].arrive_by < MIN_LATE_SAVING_SECONDS
+            for j in rescued_indices
+        )
+    ]
+
+    kept_indices = usual_indices + kept_rescued
+    kept_indices.sort(key=lambda i: (metrics[i].leave_by, metrics[i].arrive, metrics[i].changes, metrics[i].arrive_by))
+    return [found[i] for i in kept_indices]
 
 
-def _usual(result: journey.Journey) -> tuple[int, int, int]:
+def _should_rescue(candidate: _CardMetrics, key: tuple[int, int, int], usual: list[_CardMetrics]) -> bool:
+    """Whether a journey beaten on usual criteria should still be shown as a safer alternative."""
+    beaters = [other for other in usual if _beats((other.leave_by, other.changes, other.arrive), key)]
+    if not beaters:
+        return False
+    if any(
+        other.leave_by >= candidate.leave_by and other.arrive_by - candidate.arrive_by < MIN_LATE_SAVING_SECONDS
+        for other in usual
+    ):
+        return False
+    return all(_worth_rescuing(beater, candidate) for beater in beaters)
+
+
+def _worth_rescuing(beater: _CardMetrics, candidate: _CardMetrics) -> bool:
+    """Whether candidate's conservative-arrival gain justifies keeping it beside a risky usual winner."""
+    # Boarding the same final vehicle at an earlier post can lower its conservative bound without changing the ride.
+    if beater.last_trip is not None and beater.last_trip == candidate.last_trip:
+        return False
+    if beater.arrive_by - beater.arrive < RISKY_SPREAD_SECONDS:
+        return False
+    if candidate.walk_s - beater.walk_s > MAX_EXTRA_WALK_SECONDS:
+        return False
+    late_saving = beater.arrive_by - candidate.arrive_by
+    extra_duration = (beater.leave_by - candidate.leave_by) + (candidate.arrive - beater.arrive)
+    cost = extra_duration + TRANSFER_PENALTY_SECONDS * (candidate.changes - beater.changes)
+    return late_saving >= MIN_LATE_SAVING_SECONDS and late_saving > cost
+
+
+def _card_metrics(result: journey.Journey) -> _CardMetrics:
     expected = float(result.depart)
+    walk_s = 0
+    last_trip: int | None = None
     for leg in result.legs:
-        expected = expected + leg.walk_s if isinstance(leg, journey.Walk) else float(leg.arrive or 0)
-    return _floor_minute(result.depart), result.vehicles - 1, _round_minute(expected)
+        if isinstance(leg, journey.Walk):
+            expected += leg.walk_s
+            walk_s += leg.walk_s
+        else:
+            expected = float(leg.arrive or 0)
+            last_trip = leg.trip_key
+    return _CardMetrics(
+        leave_by=_floor_minute(result.depart),
+        changes=result.vehicles - 1,
+        arrive=_round_minute(expected),
+        arrive_by=_ceil_minute(result.arrive_late),
+        walk_s=walk_s,
+        last_trip=last_trip,
+    )
 
 
 def _beats(key: tuple[int, int, int], other: tuple[int, int, int]) -> bool:

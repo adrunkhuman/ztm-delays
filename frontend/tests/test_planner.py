@@ -428,6 +428,67 @@ def test_cards_beaten_on_usual_times_are_dropped() -> None:
     assert not planner._beats(direct, card(600, 0, 2280))  # noqa: SLF001 - equal cards both stay
 
 
+def _candidate(
+    depart_s: int, arrive_s: int, arrive_late_s: int, *, trips: tuple[int, ...] = (1,), walk_s: int = 0
+) -> journey.Journey:
+    legs: list[journey.Ride | journey.Walk] = []
+    if walk_s:
+        legs.append(journey.Walk("A", "B", walk_s))
+    for i, trip_key in enumerate(trips):
+        leg_arrive = arrive_s if i == len(trips) - 1 else depart_s + walk_s + 60
+        legs.append(journey.Ride(trip_key, 0, 1, depart_s + walk_s, depart_s + walk_s, leg_arrive, arrive_late_s))
+    return journey.Journey(depart_s, arrive_late_s, tuple(legs))
+
+
+def test_unbeaten_rescues_safer_alternative_when_usual_winner_is_risky() -> None:
+    direct = _candidate(8 * 3600, 8 * 3600 + 35 * 60, 8 * 3600 + 55 * 60, trips=(1,))
+    via_metro = _candidate(8 * 3600, 8 * 3600 + 37 * 60, 8 * 3600 + 42 * 60, trips=(2, 3), walk_s=180)
+    # Rescued alternative stays alongside the risky direct bus, ordered after the faster usual arrival.
+    assert planner._unbeaten([via_metro, direct]) == [direct, via_metro]  # noqa: SLF001
+
+
+def test_unbeaten_rejects_rescue_when_beater_is_predictable_or_tradeoff_fails() -> None:
+    # Predictable beater (9 min spread < 10 min threshold): even a large late saving stays dropped.
+    calm_direct = _candidate(8 * 3600, 8 * 3600 + 35 * 60, 8 * 3600 + 44 * 60, trips=(1,))
+    safer = _candidate(8 * 3600, 8 * 3600 + 36 * 60, 8 * 3600 + 36 * 60, trips=(2, 3))
+    assert planner._unbeaten([calm_direct, safer]) == [calm_direct]  # noqa: SLF001
+
+    risky_direct = _candidate(8 * 3600, 8 * 3600 + 35 * 60, 8 * 3600 + 55 * 60, trips=(1,))
+    small_gain = _candidate(8 * 3600, 8 * 3600 + 36 * 60, 8 * 3600 + 48 * 60, trips=(2, 3))  # 7m < 8m
+    long_walk = _candidate(8 * 3600, 8 * 3600 + 37 * 60, 8 * 3600 + 42 * 60, trips=(4, 5), walk_s=9 * 60)  # 9m > 8m
+    costly = _candidate(8 * 3600 - 3 * 60, 8 * 3600 + 38 * 60, 8 * 3600 + 47 * 60, trips=(6, 7))  # 8m <= 6m + 3m
+    assert planner._unbeaten([risky_direct, small_gain, long_walk, costly]) == [risky_direct]  # noqa: SLF001
+
+
+def test_unbeaten_guards_same_final_trip_already_safe_usual_and_rescued_duplicates() -> None:
+    # Same final bus boarded earlier (e.g. terminus vs next post) is never rescued as a safer alternative.
+    later_post = _candidate(8 * 3600 + 17 * 60, 9 * 3600 + 3 * 60, 9 * 3600 + 17 * 60, trips=(10,))
+    earlier_post = _candidate(8 * 3600 + 15 * 60, 9 * 3600 + 3 * 60, 9 * 3600 + 7 * 60, trips=(10,))
+    assert planner._unbeaten([earlier_post, later_post]) == [later_post]  # noqa: SLF001
+
+    feeder_a = _candidate(8 * 3600 + 17 * 60, 9 * 3600 + 3 * 60, 9 * 3600 + 17 * 60, trips=(11, 10))
+    feeder_b = _candidate(8 * 3600 + 15 * 60, 9 * 3600 + 3 * 60, 9 * 3600 + 7 * 60, trips=(12, 10))
+    assert planner._unbeaten([feeder_b, feeder_a]) == [feeder_a]  # noqa: SLF001
+
+    # An already-shown usual card leaving no earlier with a better conservative arrival suppresses redundant rescues.
+    risky_direct = _candidate(8 * 3600, 8 * 3600 + 35 * 60, 8 * 3600 + 55 * 60, trips=(1,))
+    fast_metro = _candidate(8 * 3600, 8 * 3600 + 28 * 60, 8 * 3600 + 32 * 60, trips=(2, 3, 4))
+    middle_alt = _candidate(8 * 3600, 8 * 3600 + 37 * 60, 8 * 3600 + 42 * 60, trips=(5, 6))
+    assert planner._unbeaten([risky_direct, fast_metro, middle_alt]) == [fast_metro, risky_direct]  # noqa: SLF001
+
+    # When two alternatives qualify against the risky bus, drop the one beaten by the other without a large late gain.
+    better_alt = _candidate(8 * 3600, 8 * 3600 + 37 * 60, 8 * 3600 + 43 * 60, trips=(2, 3))
+    worse_alt = _candidate(8 * 3600, 8 * 3600 + 39 * 60, 8 * 3600 + 41 * 60, trips=(4, 5))
+    assert planner._unbeaten([risky_direct, better_alt, worse_alt]) == [risky_direct, better_alt]  # noqa: SLF001
+
+
+def test_unbeaten_sorts_same_leave_by_minute_by_usual_arrival() -> None:
+    # Earlier raw second inside 08:07 with slower arrival must not appear ahead of a faster 08:07 connection.
+    slow_direct = _candidate(8 * 3600 + 7 * 60 + 10, 8 * 3600 + 52 * 60, 9 * 3600, trips=(1,))
+    fast_metro = _candidate(8 * 3600 + 7 * 60 + 45, 8 * 3600 + 44 * 60, 8 * 3600 + 44 * 60, trips=(2, 3))
+    assert planner._unbeaten([slow_direct, fast_metro]) == [fast_metro, slow_direct]  # noqa: SLF001
+
+
 def test_planner_speaks_polish_to_polish_browsers_and_remembers_the_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
