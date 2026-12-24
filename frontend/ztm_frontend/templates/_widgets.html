@@ -45,11 +45,11 @@
 {% macro hour_bars(hours, small=False) %}
   <div class="plot {% if small %}plot-mini{% endif %} hour-bars {% if small %}small{% endif %}">
     {% for row in hours %}
-      <div class="bar {{ row.tone }}" style="height: {{ row.height }}px" title="{{ '%02d'|format(row.hour) }} · {{ row.delay|delay }}"></div>
+      <div class="bar {{ row.tone }}" style="height: {{ row.height }}px" title="{{ '%02d'|format(row.hour) }} · {{ 'overnight settles next run' if row.pending else row.delay|delay }}"></div>
     {% endfor %}
   </div>
   {% if not small %}
-    <div class="plot-axis hour-axis"><span>04</span><span>08</span><span>12</span><span>16</span><span>20</span><span>00</span><span>03</span></div>
+    <div class="plot-axis hour-axis"><span>03</span><span>07</span><span>11</span><span>15</span><span>19</span><span>23</span><span>02</span></div>
   {% endif %}
 {% endmacro %}
 

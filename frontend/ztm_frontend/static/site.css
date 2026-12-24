@@ -963,12 +963,49 @@ td:nth-child(n + 2) {
 }
 
 .hour-axis {
-  display: flex;
-  justify-content: space-between;
+  position: relative;
   width: 257px;
   color: #8a8a8a;
   font-family: var(--mono);
   font-size: 0.6rem;
+}
+
+.hour-axis span {
+  position: absolute;
+  top: 0;
+}
+
+.hour-axis span:first-child {
+  left: 0;
+}
+
+.hour-axis span:nth-child(2) {
+  left: 18.75%;
+  transform: translateX(-50%);
+}
+
+.hour-axis span:nth-child(3) {
+  left: 35.42%;
+  transform: translateX(-50%);
+}
+
+.hour-axis span:nth-child(4) {
+  left: 52.08%;
+  transform: translateX(-50%);
+}
+
+.hour-axis span:nth-child(5) {
+  left: 68.75%;
+  transform: translateX(-50%);
+}
+
+.hour-axis span:nth-child(6) {
+  left: 85.42%;
+  transform: translateX(-50%);
+}
+
+.hour-axis span:last-child {
+  right: 0;
 }
 
 .week {

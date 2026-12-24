@@ -20,7 +20,7 @@ with base as (
         windows.source_end_date,
         arrivals.*,
         extract(hour from arrivals.hour_bracket at time zone 'Europe/Warsaw') as local_hour,
-        mod(extract(hour from arrivals.hour_bracket at time zone 'Europe/Warsaw') + 20, 24) as service_hour_index
+        mod(extract(hour from arrivals.hour_bracket at time zone 'Europe/Warsaw') + 21, 24) as service_hour_index
     from {{ ref('int_serving_window_arrival') }} as arrivals
     inner join {{ ref('dim_serving_window_date') }} as windows
         on arrivals.service_date = windows.service_date

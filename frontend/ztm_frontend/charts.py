@@ -5,7 +5,8 @@ from typing import Any
 
 ON_TIME_EARLY_SECONDS = -60
 ON_TIME_LATE_SECONDS = 180
-SERVICE_DAY_HOURS = (*range(4, 24), *range(4))
+SERVICE_DAY_HOURS = (*range(3, 24), *range(3))
+OVERNIGHT_HOURS = frozenset(range(3))
 HISTOGRAM_BUCKET_COUNT = 12
 HISTOGRAM_MAX_HEIGHT = 38
 HISTOGRAM_MINI_MAX_HEIGHT = 20
@@ -61,7 +62,7 @@ def delay_shape(
     }
 
 
-def hour_bars_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def hour_bars_from_rows(rows: list[dict[str, Any]], *, pending_overnight: bool = False) -> list[dict[str, Any]]:
     """Shape per-hour median delay rows into service-day ordered bars."""
     delays_by_hour = {
         int(row["local_hour"]): row.get("median_delay_seconds") for row in rows if row.get("has_min_sample")
@@ -70,10 +71,26 @@ def hour_bars_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for hour in SERVICE_DAY_HOURS:
         delay = delays_by_hour.get(hour)
         if delay is None:
-            bars.append({"hour": hour, "delay": None, "height": 0, "tone": "empty"})
+            bars.append(
+                {
+                    "hour": hour,
+                    "delay": None,
+                    "height": 0,
+                    "tone": "empty",
+                    "pending": pending_overnight and hour in OVERNIGHT_HOURS,
+                }
+            )
             continue
         rounded = round(delay)
-        bars.append({"hour": hour, "delay": rounded, "height": _bar_height(rounded), "tone": _delay_tone(rounded)})
+        bars.append(
+            {
+                "hour": hour,
+                "delay": rounded,
+                "height": _bar_height(rounded),
+                "tone": _delay_tone(rounded),
+                "pending": False,
+            }
+        )
     return bars
 
 
