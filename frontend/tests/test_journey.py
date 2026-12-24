@@ -360,6 +360,31 @@ def test_pickup_prohibition_and_previous_day_cutoff() -> None:
     assert net.search("O", "X", -100)[0].arrive_late == 121
 
 
+def test_next_day_midnight_wraparound_transfers_and_horizon_cutoff() -> None:
+    next_day = DAY + timedelta(days=1)
+    net = _network(
+        Trip(1, (Stop("O:1", 23 * 3600 + 50 * 60), Stop("X:1", 24 * 3600 + 5 * 60)), DAY, mode="metro"),
+        Trip(2, (Stop("X:1", 15 * 60), Stop("D:1", 30 * 60)), next_day, mode="metro"),
+        Trip(3, (Stop("O:1", 40 * 60), Stop("D:1", 55 * 60)), next_day, mode="metro"),
+        # Starts exactly at NEXT_DAY_HORIZON_S (11:00 next day): excluded from DAY's network.
+        Trip(4, (Stop("O:1", journey.NEXT_DAY_HORIZON_S), Stop("D:1", journey.NEXT_DAY_HORIZON_S + 600)), next_day),
+        # Starts just before NEXT_DAY_HORIZON_S: included.
+        Trip(
+            5,
+            (Stop("O:1", journey.NEXT_DAY_HORIZON_S - 60), Stop("D:1", journey.NEXT_DAY_HORIZON_S + 60)),
+            next_day,
+            mode="metro",
+        ),
+    )
+    assert set(net.trip_index) == {1, 2, 3, 5}
+    planned = journey.plan(net, "O", "D", 23 * 3600 + 30 * 60, results=4)
+    assert [_keys(item) for item in planned] == [[1, 2], [3]]
+    assert planned[0].depart == 23 * 3600 + 50 * 60
+    assert planned[0].arrive_late == journey.DAY_SECONDS + 30 * 60
+    assert planned[1].depart == journey.DAY_SECONDS + 40 * 60
+    assert planned[1].arrive_late == journey.DAY_SECONDS + 55 * 60
+
+
 def test_endpoint_walk_reconstruction_and_no_chained_footpaths() -> None:
     net = _network(
         Trip(1, (Stop("B:1", 100, margin=-10), Stop("C:1", 200))),

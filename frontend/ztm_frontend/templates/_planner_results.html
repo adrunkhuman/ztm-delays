@@ -2,8 +2,8 @@
   {% if on %}<span class="pl-flag" title="{{ t.timetable }} {{ scheduled|clock }}" aria-label="{{ t.differs }} {{ scheduled|clock }}">!</span>{% endif %}
 {%- endmacro %}
 
-{% macro planner_href(time_value) -%}
-  {{ url_for('planner_page', date=day, time=time_value, **endpoint_args) }}
+{% macro planner_href(time_value, date_value=day) -%}
+  {{ url_for('planner_page', date=date_value, time=time_value, **endpoint_args) }}
 {%- endmacro %}
 
 {% macro pill(mode, line) -%}
@@ -148,7 +148,7 @@
     {% else %}
       <p class="pl-empty">{{ t.no_route.format(origin=origin.name, destination=destination.name, time=time) }}</p>
     {% endfor %}
-    {% if later_time %}<a class="pl-more" href="{{ planner_href(later_time) }}">{{ t.later }}</a>{% endif %}
+    {% if later_time %}<a class="pl-more" href="{{ planner_href(later_time, later_date or day) }}">{{ t.later }}</a>{% endif %}
   </section>
 {% elif searched %}
   <p class="pl-empty">{{ t.choose }}</p>
