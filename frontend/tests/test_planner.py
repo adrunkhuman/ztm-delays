@@ -426,6 +426,11 @@ def test_cards_beaten_on_usual_times_are_dropped() -> None:
     assert planner._beats(direct, via_metro)  # same start, fewer changes, earlier usual arrival  # noqa: SLF001
     assert not planner._beats(direct, later)  # noqa: SLF001 - leaving later is its own option
     assert not planner._beats(direct, card(600, 0, 2280))  # noqa: SLF001 - equal cards both stay
+    # 07:43-08:49 with two changes against 07:38-08:50 with one: six minutes won for the extra change.
+    two_changes = card(27_780, 2, 31_740)
+    assert planner._beats(two_changes, card(27_480, 1, 31_800))  # noqa: SLF001
+    assert not planner._beats(two_changes, card(27_720, 1, 31_800))  # noqa: SLF001 - two minutes are not worth it
+    assert not planner._beats(two_changes, card(27_480, 0, 31_800))  # noqa: SLF001 - a direct ride stays
 
 
 def _candidate(

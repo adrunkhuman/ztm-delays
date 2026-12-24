@@ -338,7 +338,7 @@ def _unbeaten(found: list[journey.Journey]) -> list[journey.Journey]:
     """Journeys shown to passengers, ordered by leave-by minute then usual arrival.
 
     The router's front holds every late-case winner, often a change that saves a minute only in the late case.
-    Drop journeys beaten on leave-by minute, changes and usual arrival minute, unless every usual winner that
+    Drop journeys beaten on leave-by minute, changes and usual arrival minute (_beats), unless every usual winner that
     beats them has a wide late spread and the candidate delivers a large late-case saving worth its extra
     usual duration, changes and walking without an equally safe usual card leaving no earlier.
     """
@@ -414,8 +414,15 @@ def _card_metrics(result: journey.Journey) -> _CardMetrics:
 
 
 def _beats(key: tuple[int, int, int], other: tuple[int, int, int]) -> bool:
-    """Leaves no earlier, with no more changes, usually arriving no later; equal keys beat neither."""
-    return key != other and key[0] >= other[0] and key[1] <= other[1] and key[2] <= other[2]
+    """Leaves no earlier and usually arrives no later; equal keys beat neither.
+
+    Each extra change has to win TRANSFER_PENALTY_SECONDS between the two ends, and never beats a direct ride.
+    """
+    if key == other or key[0] < other[0] or key[2] > other[2]:
+        return False
+    extra = key[1] - other[1]
+    won = (key[0] - other[0]) + (other[2] - key[2])
+    return extra <= 0 or (other[1] > 0 and won >= TRANSFER_PENALTY_SECONDS * extra)
 
 
 class _CardDetails:
