@@ -130,9 +130,36 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
     for origin_index, origin_episode in enumerate(episodes):
         if origin_episode["state"] not in {"origin", "origin_destination"}:
             continue
-        if origin_index + 1 >= len(episodes) or episodes[origin_index + 1]["state"] != "outside":
+        if origin_index + 1 >= len(episodes):
             continue
-        departure_index = origin_index + 1
+        if episodes[origin_index + 1]["state"] == "outside":
+            departure_index = origin_index + 1
+        elif (
+            origin_episode["state"] == "origin_destination"
+            and episodes[origin_index + 1]["state"] == "destination"
+            and origin_index + 2 < len(episodes)
+            and episodes[origin_index + 2]["state"] == "outside"
+            and (episodes[origin_index + 1]["start"] - origin_episode["end"]).total_seconds()
+            <= TERMINAL_EPISODE_GAP_SECONDS
+            and (episodes[origin_index + 2]["start"] - episodes[origin_index + 1]["end"]).total_seconds()
+            <= TERMINAL_EPISODE_GAP_SECONDS
+            and (episodes[origin_index + 1]["end"] - episodes[origin_index + 1]["start"]).total_seconds()
+            <= MAX_REVISIT_DWELL_SECONDS
+        ):
+            # Depart at the first ping outside origin's radius so stop alignment retains a <=250 m predecessor.
+            departure_index = origin_index + 1
+        else:
+            continue
+        origin_start = origin_episode["start"]
+        if (
+            origin_episode["state"] == "origin"
+            and origin_index > 0
+            and episodes[origin_index - 1]["state"] == "origin_destination"
+            and (origin_episode["start"] - episodes[origin_index - 1]["end"]).total_seconds()
+            <= TERMINAL_EPISODE_GAP_SECONDS
+        ):
+            # Keep the preceding shared-terminal stay so stop alignment sees close crossings at origin.
+            origin_start = episodes[origin_index - 1]["start"]
         departure = episodes[departure_index]
         seen_origin_revisits = 0
         destinations: list[tuple[int, dict[str, Any]]] = []
@@ -150,6 +177,18 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
                     ):
                         break
                 elif episode["state"] == "origin":
+                    # On overlapping-terminal loops (e.g. line 208 where passenger origin sits ~100 m east of
+                    # destination), returning vehicles briefly enter origin before entering origin_destination.
+                    if (
+                        previous["state"] == "outside"
+                        and episode_index + 1 < len(episodes)
+                        and episodes[episode_index + 1]["state"] == "origin_destination"
+                        and gap_from_previous <= TERMINAL_EPISODE_GAP_SECONDS
+                        and (episodes[episode_index + 1]["start"] - episode["end"]).total_seconds()
+                        <= TERMINAL_EPISODE_GAP_SECONDS
+                        and (episode["end"] - episode["start"]).total_seconds() <= MAX_REVISIT_DWELL_SECONDS
+                    ):
+                        continue
                     # Bridge a scheduled origin loop only across a brief pass flanked by contiguous outside motion.
                     if (
                         seen_origin_revisits < origin_revisits
@@ -180,7 +219,7 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
                     break
         if not destinations:
             end = departure["start"]
-            bounded = [ping for ping in selected if origin_episode["start"] <= ping["gps_time"] <= end]
+            bounded = [ping for ping in selected if origin_start <= ping["gps_time"] <= end]
             result.append(
                 {
                     **observation,
@@ -189,11 +228,11 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
                         (
                             str(observation["vehicle_type"]),
                             str(observation["vehicle_number"]),
-                            origin_episode["start"].isoformat(),
+                            origin_start.isoformat(),
                             end.isoformat(),
                         )
                     ),
-                    "origin_event_time": origin_episode["start"],
+                    "origin_event_time": origin_start,
                     "departure_event_time": departure["start"],
                     "destination_event_time": None,
                     "source_ping_start_time": bounded[0]["gps_time"],
@@ -205,7 +244,7 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
             continue
         for revisit_count, destination in destinations:
             end = destination["start"]
-            bounded = [ping for ping in selected if origin_episode["start"] <= ping["gps_time"] <= end]
+            bounded = [ping for ping in selected if origin_start <= ping["gps_time"] <= end]
             result.append(
                 {
                     **observation,
@@ -214,11 +253,11 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
                         (
                             str(observation["vehicle_type"]),
                             str(observation["vehicle_number"]),
-                            origin_episode["start"].isoformat(),
+                            origin_start.isoformat(),
                             end.isoformat(),
                         )
                     ),
-                    "origin_event_time": origin_episode["start"],
+                    "origin_event_time": origin_start,
                     "departure_event_time": departure["start"],
                     "destination_event_time": destination["start"],
                     "source_ping_start_time": bounded[0]["gps_time"],

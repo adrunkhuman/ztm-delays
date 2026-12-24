@@ -11,6 +11,7 @@ from ztm_matcher.alignment import (
     resolve_competing_ownership,
     settle_duty,
 )
+from ztm_matcher.stop_alignment import align_stop_crossings
 
 BASE = datetime(2026, 1, 15, 9, tzinfo=UTC)
 
@@ -552,3 +553,119 @@ def test_destination_loop_falls_back_to_first_arrival_when_second_blocks_next_tr
     assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
     assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
     assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=18)
+
+
+def test_overlapping_terminal_loop_handles_origin_side_approach_and_departure() -> None:
+    # Line 208 geometry: destination at 21.0000, passenger origin 110 m east at 21.0016 (<= 250 m).
+    # At 21.0040 (~275 m from dest, ~165 m from origin), state is "origin" immediately before "outside"
+    # on departure and immediately before "origin_destination" on return.
+    first = {
+        **_course("loop-1", 1, line="208"),
+        "origin_lon": 21.0016,
+        "destination_lon": 21.0000,
+    }
+    second = {
+        **_course("loop-2", 2, line="208"),
+        "origin_lon": 21.0016,
+        "destination_lon": 21.0000,
+    }
+    pings = [
+        # Trip 1: sit at destination/origin_destination (t=-1..0), depart east via origin (t=1) -> outside (t=2..13),
+        # return from east via origin (t=14) -> origin_destination (t=15..19).
+        _ping(-1, 0.0000, line="208"),
+        _ping(0, 0.0016, line="208"),
+        _ping(1, 0.0040, line="208"),
+        _ping(2, 0.0100, line="208"),
+        _ping(13, 0.0100, line="208"),
+        _ping(14, 0.0040, line="208"),
+        _ping(15, 0.0000, line="208"),
+        _ping(17, 0.0000, line="208"),
+        _ping(19, 0.0016, line="208"),
+        # Trip 2: depart east via origin (t=20) -> outside (t=21..33),
+        # return via origin (t=34) -> origin_destination (t=35).
+        _ping(20, 0.0040, line="208"),
+        _ping(21, 0.0100, line="208"),
+        _ping(33, 0.0100, line="208"),
+        _ping(34, 0.0040, line="208"),
+        _ping(35, 0.0000, line="208"),
+    ]
+    evidence = _evidence(first, pings) + _evidence(second, pings)
+    candidates = [item for item in _evidence(first, pings) if item["candidate_kind"] == "candidate"]
+    assert len(candidates) == 2
+    # Preceding shared-terminal stay is retained in source_ping_start_time so stop alignment sees origin at t=0.
+    assert candidates[0]["origin_event_time"] == BASE - timedelta(minutes=1)
+    assert candidates[0]["departure_event_time"] == BASE + timedelta(minutes=2)
+    assert candidates[0]["destination_event_time"] == BASE + timedelta(minutes=15)
+    assert candidates[1]["origin_event_time"] == BASE + timedelta(minutes=15)
+
+    outcomes = settle_duty([first, second], evidence)
+    assert [row["execution_status"] for row in outcomes] == ["executed", "executed"]
+    assert outcomes[0]["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
+    assert outcomes[1]["ownership_interval_start_time"] == BASE + timedelta(minutes=21)
+    assert outcomes[1]["ownership_interval_end_time"] == BASE + timedelta(minutes=35)
+
+
+def test_overlapping_terminal_loop_handles_destination_side_departure() -> None:
+    # Origin at 21.0016, destination at 21.0000; vehicle leaves west via destination-only slice (-0.0025).
+    course = {**_course("west-loop", 1, line="208"), "origin_lon": 21.0016, "destination_lon": 21.0000}
+    pings = [
+        _ping(-1, 0.0016, line="208"),
+        _ping(0, 0.0016, line="208"),
+        _ping(1, -0.0025, line="208"),
+        _ping(2, -0.0100, line="208"),
+        _ping(13, -0.0100, line="208"),
+        _ping(14, 0.0040, line="208"),
+        _ping(15, 0.0000, line="208"),
+        _ping(16, 0.0000, line="208"),
+    ]
+    outcome = settle_duty([course], _evidence(course, pings))[0]
+
+    assert outcome["execution_status"] == "executed"
+    assert outcome["ownership_interval_start_time"] == BASE + timedelta(minutes=1)
+    assert outcome["ownership_interval_end_time"] == BASE + timedelta(minutes=15)
+
+    # Verify stop_alignment retains Stop 1 (origin) when ownership starts at the destination-only ping.
+    semantics = [
+        {
+            "stop_id": f"s{seq}",
+            "stop_group_id": f"g{seq}",
+            "stop_sequence": seq,
+            "stop_lat": 52.0,
+            "stop_lon": lon,
+            "arrival_time_seconds": (10 * 3600) + offset * 60,
+            "departure_time_seconds": (10 * 3600) + offset * 60,
+            "pickup_type": 0,
+            "drop_off_type": 0,
+            "stop_service_class": "regular",
+            "stop_execution_class": "passenger",
+            "classification_confidence": "high",
+            "classification_reason": "gtfs_passenger_stop",
+            "classification_evidence": [],
+            "is_passenger_stop": True,
+            "are_passenger_boundaries_settled": True,
+            "first_passenger_stop_sequence": 1,
+            "last_passenger_stop_sequence": 3,
+        }
+        for seq, lon, offset in ((1, 21.0016, 0), (2, 20.9900, 2), (3, 21.0000, 15))
+    ]
+    aligned = align_stop_crossings(outcome, semantics, pings)
+    assert [row["stop_sequence"] for row in aligned.passenger_arrivals] == [1, 2, 3]
+
+
+def test_overlapping_terminal_loop_still_aborts_on_origin_dwell_without_destination() -> None:
+    course = {**_course("short-loop", 1, line="208"), "origin_lon": 21.0016, "destination_lon": 21.0000}
+    # Contiguous outside -> origin return (gap 60 s <= 180 s), then dwells 7 min (> MAX_REVISIT_DWELL_SECONDS)
+    # in the origin-only slice before entering origin_destination.
+    pings = [
+        _ping(0, 0.0000, line="208"),
+        _ping(1, 0.0040, line="208"),
+        _ping(2, 0.0100, line="208"),
+        _ping(7, 0.0100, line="208"),
+        _ping(8, 0.0040, line="208"),
+        _ping(10, 0.0040, line="208"),
+        _ping(12, 0.0040, line="208"),
+        _ping(15, 0.0040, line="208"),
+        _ping(16, 0.0000, line="208"),
+    ]
+    candidates = [item for item in _evidence(course, pings) if item["candidate_kind"] == "candidate"]
+    assert candidates == []
