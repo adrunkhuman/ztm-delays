@@ -466,11 +466,11 @@ models:
       - name: end_delay_seconds
         description: Difference in seconds between actual_end_time and scheduled_end_time. Positive values are late.
       - name: stops_expected
-        description: Number of required regular passenger stops for the matched trip. Request and explicit non-passenger stops are excluded.
+        description: Number of evaluated passenger stops for the matched trip (regular passenger stops, or all request passenger stops when a trip has no regular stops). Explicit non-passenger stops are excluded.
       - name: stops_detected
-        description: Number of required regular passenger stops detected from high-confidence GPS segment crossings.
+        description: Number of evaluated passenger stops detected from high-confidence GPS segment crossings.
       - name: detected_stop_ratio
-        description: Detected required regular passenger stops divided by expected required regular passenger stops.
+        description: Detected evaluated passenger stops divided by expected evaluated passenger stops.
       - name: first_detected_stop_sequence
         description: Lowest scheduled stop_sequence detected for this realized trip.
       - name: last_detected_stop_sequence
