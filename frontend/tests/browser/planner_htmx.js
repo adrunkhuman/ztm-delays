@@ -381,11 +381,18 @@
     const added = doc.querySelector('.pl-card').cloneNode(true);
     added.id = 'pl-card-added'; added.dataset.key = 'added';
     doc.querySelector('.pl-card').before(added);
-    more.click();
     const sent = () => requests.filter(r => r.url.pathname === '/planner/results');
-    await until(() => sent().length === 1, 'growing did not request the results fragment');
-    check(sent()[0].url.searchParams.get('earlier') === '1', 'growing lost its count');
-    sent()[0].resolve(doc.querySelector('#pl-results').outerHTML);
+    // A click takes over from the minute's refresh; more clicks do not restart it.
+    htmx.trigger('#pl-results', 'refresh');
+    await until(() => sent().length === 1, 'refresh did not start');
+    more.click();
+    await until(() => sent().length === 2, 'growing did not request the results fragment');
+    check(sent()[0].signal.aborted, 'refresh kept running beside growing');
+    check(more.matches('.htmx-request'), 'the pressed link does not show that it is loading');
+    more.click(); htmx.trigger('#pl-results', 'refresh'); await sleep(30);
+    check(sent().length === 2 && !sent()[1].signal.aborted, 'a repeated click or a refresh restarted growing');
+    check(sent()[1].url.searchParams.get('earlier') === '1', 'growing lost its count');
+    sent()[1].resolve(doc.querySelector('#pl-results').outerHTML);
     await until(() => document.querySelectorAll('.pl-card').length === old.length + 1, 'no card added');
     const cards = [...document.querySelectorAll('.pl-card')];
     check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');

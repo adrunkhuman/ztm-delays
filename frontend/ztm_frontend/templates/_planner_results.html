@@ -4,11 +4,12 @@
 
 {% macro more(side) -%}
   {# Grows the list in place: the morph keeps the cards already there, and planner.js slides them to make room.
-     Without scripts it is a plain link to the longer list. #}
+     Without scripts it is a plain link to the longer list. Clicks while one is loading are ignored: replacing the
+     request would let an impatient reader cancel it forever. The minute's refresh gives way to a click. #}
   {% if side in grow %}
     {% set query = dict(dict(date=day, time=time, **mode_args), **dict(endpoint_args, **grow[side])) %}
     <a class="pl-more" id="pl-{{ side }}" href="{{ url_for('planner_page', **query) }}" hx-get="{{ url_for('planner_results', lang=lang, **query) }}"
-      hx-target="#pl-results" hx-swap="outerMorph" hx-sync="#pl-results:replace" hx-replace-url="{{ url_for('planner_page', **query) }}">{{ t[side] }}</a>
+      hx-target="#pl-results" hx-swap="outerMorph" hx-sync="#pl-results:drop" hx-indicator="this" hx-replace-url="{{ url_for('planner_page', **query) }}">{{ t[side] }}</a>
   {% endif %}
 {%- endmacro %}
 
@@ -43,7 +44,7 @@
      ones stay open (planner.js), and matches them by id, so a card that left the list does not pass its state on. #}
   <section id="pl-results" class="pl-results{% if arriving %} arriving{% endif %}" aria-label="{{ t.results }}"
     {%- if live_results %} hx-get="{{ url_for('planner_results', date=day, time=time, lang=lang, **dict(dict(mode_args, **grown), **endpoint_args)) }}" hx-trigger="every 60s [plannerShouldRefresh()]"
-    hx-swap="outerMorph" hx-sync="this:drop"{% endif %}>
+    hx-swap="outerMorph" hx-sync="this:abort"{% endif %}>
     {# Always by departure, earliest first, around the best card for the time asked. #}
     {% if missed and results %}<p class="pl-missed">{{ (t.missed if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>{% endif %}
     {{ more('earlier') }}

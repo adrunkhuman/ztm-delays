@@ -3105,7 +3105,8 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 }
 
 .pl-more.htmx-request {
-  color: var(--muted);
+  opacity: 0.5;
+  cursor: progress;
 }
 
 /* The one card the list is built around. */
