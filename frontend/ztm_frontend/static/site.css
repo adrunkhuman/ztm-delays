@@ -3087,6 +3087,33 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   color: var(--blue);
 }
 
+.pl-more.htmx-request {
+  color: var(--muted);
+}
+
+/* The one card the list is built around. */
+.pl-card.best {
+  box-shadow: inset 3px 0 var(--blue);
+}
+
+/* Where the list crosses the time asked for. */
+.pl-crossing {
+  display: flex;
+  gap: 0.7rem;
+  align-items: center;
+  margin: 0.2rem 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.pl-crossing::before,
+.pl-crossing::after {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  content: "";
+}
+
 .pl-missed {
   margin: 0;
   color: var(--fg2);

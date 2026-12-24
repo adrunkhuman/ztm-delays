@@ -186,11 +186,15 @@ def test_connections_and_page_use_router_timings(tmp_path: Path) -> None:
 
     page = planner.get_page(path, {"from": "1001", "to": "2002", "date": DAY.isoformat(), "time": "07:00"}, DAY, 0)
     assert page["results"] == results
-    assert (page["links"]["earlier"]["before"], page["links"]["later"]["time"]) == ("2026-09-23T07:00", "08:31")
+    assert [card["best"] for card in results] == [True, False]
     at_deadline = planner.connections(path, "1001", "2002", DAY, first["depart"])
     after_deadline = planner.connections(path, "1001", "2002", DAY, first["depart"] + 1)
     assert at_deadline == results
-    assert after_deadline == [second]
+    # The best card is now the second; the first is listed as leaving before the time asked.
+    assert [(c["depart"], c["best"], c.get("crossing", False)) for c in after_deadline] == [
+        (first["depart"], False, False),
+        (second["depart"], True, True),
+    ]
 
 
 def test_post_labels_name_the_post_metro_or_train() -> None:
@@ -224,7 +228,7 @@ def test_planner_page_renders_cards_and_trip_stops(tmp_path: Path, monkeypatch: 
     client = _client(tmp_path, monkeypatch)
     page = client.get("/planner?date=2026-09-23&time=07:00&from=1001&to=2002").get_data(as_text=True)
     assert 'href="/planner"' in page
-    assert page.count('class="pl-card"') == len(
+    assert page.count('class="pl-card') == len(
         planner.connections(tmp_path / "planner" / "planner.duckdb", "1001", "2002", DAY, 7 * 3600)
     )
     assert '<span class="pl-time mono">07:29</span>' in page  # be at the stop
@@ -233,7 +237,6 @@ def test_planner_page_renders_cards_and_trip_stops(tmp_path: Path, monkeypatch: 
     assert "9 times in 10" not in page  # a whole journey's bound is not a calibrated 90%
     assert 'title="timetable 07:50"' in page  # arrival flagged against the timetable
     assert 'class="landing-line-pill mono pl-pill mode-bus" title="bus">110</span>' in page
-    assert "Later routes" in page
     assert "/planner/trip/-5?date=2026-09-23&amp;board=0&amp;alight=1" in page
     _assert_lazy_stops(client, page, [(1, "Łomianki", "Metro Marymont"), (-5, "Łomianki", "Metro Marymont")])
 
@@ -269,7 +272,6 @@ def test_connection_uses_late_bus_bound_and_walk_to_choose_metro(tmp_path: Path)
     assert planner.clock(result["arrive_by"]) == "08:18"
     page = planner.get_page(path, {"from": "1001", "to": "4004", "time": "07:00"}, DAY, 0)
     assert page["results"] == [result]
-    assert page["links"]["later"]["time"] == "07:30"  # advances past 07:29:30, not the 07:31 expected departure
 
 
 def test_multi_leg_page_renders_changes_walks_and_distinct_lazy_stops(
@@ -279,7 +281,7 @@ def test_multi_leg_page_renders_changes_walks_and_distinct_lazy_stops(
     response = client.get("/planner?date=2026-09-23&time=07:00&from=1001&to=4004")
     assert response.status_code == HTTPStatus.OK
     page = response.get_data(as_text=True)
-    assert page.count('class="pl-card"') == 1
+    assert page.count('class="pl-card') == 1
     assert 'class="landing-line-pill mono pl-pill mode-metro" title="metro">M1</span>' in page
     assert "pl-walk-chip" not in page  # the 2 min change walk is only in the itinerary
     assert "walk 2 min · 120 m" in page
@@ -349,12 +351,18 @@ def test_page_keeps_one_generation_when_artifact_is_published_mid_request(
     original = planner.search
 
     def publish_then_search(  # noqa: PLR0913
-        artifact: Path, origin: str, destination: str, day: date, after_sod: int, now: datetime | None = None
-    ) -> tuple[list[dict[str, Any]], int | None]:
+        artifact: Path,
+        origin: str,
+        destination: str,
+        day: date,
+        after_sod: int,
+        now: datetime | None,
+        **options: Any,  # noqa: ANN401
+    ) -> planner.Listing:
         # Date/stop lookups already opened the old request-scoped connection.
         replacement.replace(path)
         monkeypatch.setattr(planner, "search", original)
-        return original(artifact, origin, destination, day, after_sod, now)
+        return original(artifact, origin, destination, day, after_sod, now, **options)
 
     monkeypatch.setattr(planner, "search", publish_then_search)
     url = "/planner?date=2026-09-23&time=07:00&from=1001&to=2002"
@@ -523,25 +531,6 @@ def test_polish_plurals_and_eu_dates() -> None:
     assert planner_text.day_label(DAY + timedelta(days=2), DAY, "en") == "Fri 25 Sep"
 
 
-def test_later_page_starts_where_an_unshown_journey_would_be_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
-    def found(*departs: int) -> None:
-        legs = (journey.Walk("a", "b", 60),)
-        results = [journey.Journey(d, d + 600, legs) for d in departs]
-        monkeypatch.setattr(planner.journey, "plan", lambda *_args, **_kwargs: results)
-
-    monkeypatch.setattr(planner.journey, "network", lambda *_args: None)
-    monkeypatch.setattr(
-        planner, "_connection", lambda _path, result, _day, _current, **_kwargs: {"depart": result.depart}
-    )
-    shown = [600 + 60 * i for i in range(planner.RESULTS)]  # the last card leaves at 00:15:00
-    found(*shown, shown[-1] + 30)  # an unshown journey at 00:15:30
-    assert planner.search(Path(), "1", "2", DAY, 0)[1] == shown[-1]
-    found(*shown, shown[-1] + 60)
-    assert planner.search(Path(), "1", "2", DAY, 0)[1] == shown[-1] + 60
-    found(*[600] * (planner.RESULTS + 1))  # a whole page in the requested minute still advances
-    assert planner.search(Path(), "1", "2", DAY, 600)[1] == 660
-
-
 def test_coordinate_page_routes_both_walks_with_labels_distances_and_times(tmp_path: Path) -> None:
     path = tmp_path / "planner.duckdb"
     _write_artifact(path)
@@ -576,7 +565,6 @@ def test_coordinate_page_routes_both_walks_with_labels_distances_and_times(tmp_p
     assert alight["arrive"] == 28560
     assert end["arrive"] == first["arrive"] == round((28560 + 30) / 60) * 60
     assert first["arrive_by"] == 29040  # ceil(bus late arrival 28980 + egress 30 s)
-    assert (page["links"]["earlier"]["before"], page["links"]["later"]["time"]) == ("2026-09-23T07:00", "08:30")
 
 
 def test_point_stop_and_stop_point_search_apis_keep_stop_results_unchanged(tmp_path: Path) -> None:
@@ -643,7 +631,7 @@ def test_valid_but_unreachable_coordinates_keep_point_identity_and_canonical_arg
     }
     assert page["searched"] is True
     assert page["results"] == []
-    assert page["links"] == {}
+    assert page["grow"] == {}
 
 
 def test_nonzero_point_walk_distances_and_timings_reach_card_nodes(tmp_path: Path) -> None:
@@ -722,9 +710,7 @@ def test_date_picker_starts_today(tmp_path: Path) -> None:
     ]
 
 
-def test_late_evening_search_wraps_to_next_day_and_advances_later_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_late_evening_search_wraps_to_next_day(tmp_path: Path) -> None:
     path = tmp_path / "planner.duckdb"
     _write_artifact(path)
     next_day = DAY + timedelta(days=1)
@@ -749,29 +735,10 @@ def test_late_evening_search_wraps_to_next_day_and_advances_later_link(
 
     page = planner.get_page(path, {"date": str(DAY), "time": "23:30", "from": "1001", "to": "2002"}, DAY, 0)
     assert [planner.clock(card["leave_by"]) for card in page["results"]] == ["00:09", "00:39"]
-    assert page["links"]["later"] == {"date": str(next_day), "time": "00:40"}
     stops = planner.trip_stops(path, 901, 0, 1, DAY)
     assert [planner.clock(stop["expected"]) for stop in stops] == ["00:10", "00:25"]
 
-    # On the last published date there is no day + 1, so no later link past midnight.
+    # On the last published date there is no day + 1, so nothing past midnight.
     last_page = planner.get_page(path, {"date": str(next_day), "time": "23:30", "from": "1001", "to": "2002"}, DAY, 0)
     assert last_page["results"] == []
-    assert last_page["links"] == {}
-
-    # Rendered HTML link points to next_day past midnight.
-    client = _client(tmp_path / "web", monkeypatch)
-    with duckdb.connect(str(tmp_path / "web" / "planner" / "planner.duckdb")) as connection:
-        connection.execute(
-            "insert into planner_trip values (901, ?, 'bus', 'N01', 'Metro Marymont', null, null, null)",
-            [next_day],
-        )
-        connection.execute(
-            """
-            insert into planner_stop values
-                (901, 0, '100101', '1001', 'Nowodwory', 600, 0, 60, -60, 0.0, 600, false, null),
-                (901, 1, '200201', '2002', 'Metro Marymont', 1500, 0, 60, null, 900.0, 1500, true, null)
-            """
-        )
-    html = client.get(f"/planner?date={DAY}&time=23:30&from=1001&to=2002").get_data(as_text=True)
-    assert f"date={next_day}" in html
-    assert "time=00:10" in html
+    assert last_page["grow"] == {}

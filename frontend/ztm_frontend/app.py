@@ -40,7 +40,7 @@ MAP_POPUP_CHIPS = 5
 MAP_NEUTRAL_SECONDS = 10
 # The planner form's query keys; links rebuilt from the request (the language switch) carry only these.
 PLANNER_ARGS = (
-    "date", "mode", "time", "before", "after", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon",
+    "date", "mode", "time", "earlier", "later", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon",
 )  # fmt: skip
 PLANNER_LANG_COOKIE = "planner_lang"
 PLANNER_LANG_COOKIE_SECONDS = 365 * 86_400

@@ -766,9 +766,8 @@ def plan(  # noqa: PLR0913
     after: int,
     results: int,
     useful: Callable[[list[Journey]], list[Journey]] | None = None,
-    until: int | None = None,
 ) -> list[Journey]:
-    """Up to results nondominated journeys leaving no earlier than after (and before until), by departure.
+    """Up to results nondominated journeys leaving no earlier than after, by departure.
 
     useful, if given, filters the journeys before they are counted and returned.
     Departure windows follow one another from after; each runs from its latest departure to its earliest,
@@ -779,8 +778,6 @@ def plan(  # noqa: PLR0913
         return []
     found: list[Journey] = []
     start, width, stop = after, PROFILE_WINDOW_S, after + PROFILE_SPAN_S
-    if until is not None:
-        stop = min(stop, until)
     kept: list[Journey] = []
     while start < stop and len(kept) < results:
         end = min(start + width, stop)
@@ -828,17 +825,14 @@ def plan_back(  # noqa: PLR0913
 ) -> list[Journey]:
     """The last journeys leaving before a time, or arriving by one even if late; by departure.
 
-    Nondominated, and at least results of them if they exist within PROFILE_SPAN_S. by or before is required; with
-    both, before continues a deadline's list. The deadline applies before useful, so a journey missing it cannot hide
+    Nondominated, and at least results of them if they exist within PROFILE_SPAN_S. One of by and before is given.
+    The deadline applies before useful, so a journey missing it cannot hide
     one that holds it. The profile already goes from later to earlier departures, so one set of labels serves every
     window, and an earlier window's journey can never beat a later one's.
     """
     profile = net.profile(origin_group, destination_group)
     if not (profile.origins or profile.access) or not profile.targets:
         return []
-    ends = []
-    if before is not None:
-        ends.append(before + PROFILE_WINDOW_S)  # the journeys just after it, for useful to compare with
     if by is not None:
         fastest = min(
             [profile.to_target[stop] for stop in profile.origins]
@@ -846,8 +840,11 @@ def plan_back(  # noqa: PLR0913
         )
         if math.isinf(fastest):
             return []
-        ends.append(math.floor(by - fastest) + 1)  # leaving later cannot make it even without waiting
-    end = min(ends)
+        end = math.floor(by - fastest) + 1  # leaving later cannot make it even without waiting
+    elif before is not None:
+        end = before + PROFILE_WINDOW_S  # the journeys just after it, for useful to compare with
+    else:
+        raise ValueError("a deadline or a departure to search back from is required")
     end += -end % 60  # keep each minute's departures in one window: useful may compare whole minutes
     stop = (before if before is not None else end) - PROFILE_SPAN_S
     if not_before is not None:

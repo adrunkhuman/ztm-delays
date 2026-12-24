@@ -329,7 +329,30 @@
   document.addEventListener("htmx:before:swap", (event) => {
     const ctx = event.detail.ctx;
     if (ctx.sourceElement.matches(".pl-input") && !currentSuggestion(ctx)) event.preventDefault();
+    if (ctx.sourceElement.matches(".pl-more") && ctx.sourceElement.closest("#pl-results")) growing = rowTops();
   });
+
+  // "Earlier" and "later" add cards around those in view: each kept row slides from where it was and the new ones
+  // fade in. The browser must not scroll to hold the old rows still, or earlier cards would arrive out of sight.
+  const GROW_MS = 320;
+  let growing = null;
+  const rows = () => [...document.querySelectorAll("#pl-results > *")];
+  function rowTops() {
+    document.documentElement.style.overflowAnchor = "none";
+    return new Map(rows().map((row) => [row, row.getBoundingClientRect().top]));
+  }
+  function slideRows(before) {
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const row of still ? [] : rows()) {
+      const from = before.get(row);
+      const shift = from === undefined ? 0 : from - row.getBoundingClientRect().top;
+      const frames = from === undefined ? [{ opacity: 0, transform: "translateY(-0.6rem)" }, { opacity: 1, transform: "none" }]
+        : shift ? [{ transform: `translateY(${shift}px)` }, { transform: "none" }] : null;
+      if (frames) row.animate(frames, { duration: GROW_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" });
+    }
+    setTimeout(() => { document.documentElement.style.overflowAnchor = ""; }, GROW_MS);
+  }
+
   // The server never renders a card or stop list open, so the refresh's morph would close the reader's. htmx offers
   // its morph hooks to extensions only; returning false keeps the attribute.
   htmx.registerExtension("planner-open", {
@@ -338,6 +361,8 @@
   document.addEventListener("htmx:after:swap", (event) => {
     const results = event.detail.ctx.target;
     if (results?.id !== "pl-results") return;
+    if (growing) slideRows(growing);
+    growing = null;
     // htmx cleans up only the elements it processed, so a card the morph removed leaves its map behind.
     for (const [box, minimap] of minimaps) {
       if (box.isConnected) continue;
@@ -539,14 +564,15 @@
       data.legs.filter(leg => leg.kind === "ride").map(leg => feature(leg.path, { colour: colour(leg.mode) }))));
   }
 
-  // Wide screens: one large map beside the list. It follows the opened card, or the first one; a refresh of the
+  // Wide screens: one large map beside the list. It follows the opened card, or the best one; a refresh of the
   // same card updates its lines in place, so a reader's pan and zoom survive the minute's live update.
   const wide = window.matchMedia("(min-width: 1100px)");
   let side = null;
   async function showSide() {
     const box = document.querySelector("#pl-side-map");
     if (!box || !wide.matches) return;
-    const card = document.querySelector(".pl-card[open]") || document.querySelector(".pl-card");
+    const card = [".pl-card[open]", ".pl-card.best", ".pl-card"]
+      .map((selector) => document.querySelector(selector)).find(Boolean);
     const source = card?.querySelector(".pl-journey-map");
     if (!source) return;
     const data = JSON.parse(source.dataset.map);

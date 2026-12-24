@@ -370,6 +370,28 @@
     check(journeys().length === 0 && submissions === 0, 'refresh/typing submitted the form');
   }
 
+  // "Earlier" adds cards above those shown: the same elements slide down and the address follows.
+  async function growing() {
+    const more = document.querySelector('#pl-earlier'), old = [...document.querySelectorAll('.pl-card')];
+    old[0].open = true;
+    const doc = new DOMParser().parseFromString(snapshots['results_' + lang], 'text/html');
+    const added = doc.querySelector('.pl-card').cloneNode(true);
+    added.id = 'pl-card-added'; added.dataset.key = 'added';
+    doc.querySelector('.pl-card').before(added);
+    more.click();
+    const sent = () => requests.filter(r => r.url.pathname === '/planner/results');
+    await until(() => sent().length === 1, 'growing did not request the results fragment');
+    check(sent()[0].url.searchParams.get('earlier') === '1', 'growing lost its count');
+    sent()[0].resolve(doc.querySelector('#pl-results').outerHTML);
+    await until(() => document.querySelectorAll('.pl-card').length === old.length + 1, 'no card added');
+    const cards = [...document.querySelectorAll('.pl-card')];
+    check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');
+    check(cards[1].open && !cards[0].open, 'growing lost the open card');
+    check(cards.every(card => card.getAnimations().length === 1), 'cards did not slide');
+    check(new URL(location.href).searchParams.get('earlier') === '1', 'address does not follow the list');
+    check(journeys().length === 0, 'growing loaded the whole page');
+  }
+
   let submissions = 0;
   document.addEventListener('submit', () => submissions++);
   document.addEventListener('DOMContentLoaded', () => {
@@ -377,7 +399,7 @@
     setTimeout(async () => {
       const result = document.querySelector('#browser-result');
       try {
-        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results})[scenario])();
+        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results, growing})[scenario])();
         result.textContent = 'PASS: ' + scenario + '/' + lang;
       } catch (error) {
         result.textContent = 'FAIL: ' + error.stack + '\nrequests: ' + requests.map(r => r.url.pathname + r.url.search + ' aborted=' + r.signal?.aborted).join('\n');

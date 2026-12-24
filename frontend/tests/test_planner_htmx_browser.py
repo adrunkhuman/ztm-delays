@@ -122,6 +122,7 @@ def _server(page: str) -> Iterator[tuple[str, list[str]]]:
         ("cancellation", "en"),
         ("navigation", "en"),
         ("results", "en"),
+        ("growing", "en"),
         ("assets-css", "en"),
         ("assets-js", "en"),
     ],

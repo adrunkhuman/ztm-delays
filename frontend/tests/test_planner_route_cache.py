@@ -49,23 +49,22 @@ def test_search_caches_only_raw_routes_and_renders_current_point_labels(
     _write_artifact(path)
     origin = journey.Point(52.332, 20.921, "Home")
     destination = journey.Point(52.2705, 20.97, "Office")
-    first, later = planner.search(path, origin, destination, DAY, 7 * 3600)
+    first = planner.search(path, origin, destination, DAY, 7 * 3600).cards
     assert first
     assert first[0]["timeline"][0]["name"] == "Home"
     assert first[0]["timeline"][-1]["name"] == "Office"
     first[0]["chips"].clear()
     renamed = journey.Point(origin.lat, origin.lon, "New home")
     renamed_end = journey.Point(destination.lat, destination.lon, "New office")
-    second, next_page = planner.search(path, renamed, renamed_end, DAY, 7 * 3600)
+    second = planner.search(path, renamed, renamed_end, DAY, 7 * 3600).cards
     assert len(plans) == 1
     assert second[0]["timeline"][0]["name"] == "New home"
     assert second[0]["timeline"][-1]["name"] == "New office"
     assert second[0]["chips"]
-    assert next_page == later
     # Artifact lookups are still per request, even on a raw-route hit.
     with duckdb.connect(str(path)) as connection:
         connection.execute("update planner_stop set stop_name = 'Current stop' where stop_group_id = '1001'")
-    refreshed, _ = planner.search(path, renamed, renamed_end, DAY, 7 * 3600)
+    refreshed = planner.search(path, renamed, renamed_end, DAY, 7 * 3600).cards
     assert refreshed[0]["from_name"] == "Current stop"
     assert len(plans) == 1
 
@@ -168,5 +167,5 @@ def test_live_feed_patched_networks_are_cached_separately_and_stale_feed_uses_sc
     assert len(plans) == 3
     assert plans[2] is not plans[1]
     assert second != first
-    assert planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 30)) == baseline
+    assert planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 30)).cards == baseline.cards
     assert len(plans) == 3

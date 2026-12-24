@@ -1025,9 +1025,9 @@ def test_arrive_by_is_the_front_of_searches_holding_the_deadline(
         assert [(j.depart, j.arrive_late, j.vehicles) for j in planned] == expected
         for result in planned:
             _assert_feasible(net, result)
-        # An earlier page and a floor only cut the same front.
-        cut = journey.plan_back(net, "O", "D", results=100, by=by, before=400, not_before=200)
-        assert [(j.depart, j.arrive_late, j.vehicles) for j in cut] == [j for j in expected if 200 <= j[0] < 400]
+        # A floor only cuts the same front.
+        cut = journey.plan_back(net, "O", "D", results=100, by=by, not_before=200)
+        assert [(j.depart, j.arrive_late, j.vehicles) for j in cut] == [j for j in expected if j[0] >= 200]
         # Without a deadline: what the whole list has before a departure.
         earlier = journey.plan_back(net, "O", "D", results=100, before=400)
         whole = _front_by(net, 1000, journey.INF)
