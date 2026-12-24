@@ -619,6 +619,39 @@ def _align(
     return selected, _is_ambiguous(selected, states, candidates)
 
 
+def _is_dwell_delay_coherent(
+    index: int,
+    candidate: CrossingCandidate,
+    selected: tuple[CrossingCandidate | None, ...],
+    stops: list[dict[str, Any]],
+) -> bool:
+    """Reject dwell re-timing that injects a delay jump exceeding consecutive-stop coherence."""
+    dwell_delay = (candidate.actual_time - candidate.scheduled_time).total_seconds()
+    previous = next(
+        (
+            selected[position]
+            for position in range(index - 1, -1, -1)
+            if selected[position] is not None and stops[position].get("is_passenger_stop")
+        ),
+        None,
+    )
+    following = next(
+        (
+            selected[position]
+            for position in range(index + 1, len(selected))
+            if selected[position] is not None and stops[position].get("is_passenger_stop")
+        ),
+        None,
+    )
+    for neighbor in (previous, following):
+        if neighbor is None:
+            continue
+        neighbor_delay = (neighbor.actual_time - neighbor.scheduled_time).total_seconds()
+        if abs(dwell_delay - neighbor_delay) > MAX_CONSECUTIVE_DELAY_CHANGE_SECONDS:
+            return False
+    return True
+
+
 def align_stop_crossings(
     execution: dict[str, Any], semantics: list[dict[str, Any]], pings: list[dict[str, Any]]
 ) -> AlignmentResult:
@@ -646,6 +679,7 @@ def align_stop_crossings(
             for position, other in enumerate(selected)
             if other is not None and position != index and stops[position].get("is_passenger_stop")
         )
+        and _is_dwell_delay_coherent(index, candidate, selected, stops)
     }
     # Runner-up paths that differ only at a terminal pinned by dwell or at a non-passenger technical
     # prefix/suffix produce the exact same passenger arrivals and should not mark the trip ambiguous.

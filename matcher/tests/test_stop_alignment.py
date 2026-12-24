@@ -775,3 +775,35 @@ def test_technical_suffix_revisit_does_not_mark_passenger_trip_ambiguous() -> No
     assert not result.ambiguous
     assert [row["stop_sequence"] for row in result.passenger_arrivals] == [1, 2, 3]
     assert all(row["alignment_confidence"] == "high" for row in result.passenger_arrivals)
+
+
+def test_terminal_dwell_rejects_delay_incoherent_layover_crossing() -> None:
+    stops = _with_schedule([_stop(1, 0.0), _stop(2, 0.006), _stop(3, 0.012)])
+    # Origin scheduled at t=1200, stop 2 at t=1260, stop 3 at t=1320.
+    for stop, offset in zip(stops, (1200, 1260, 1320), strict=True):
+        stop["arrival_time_seconds"] = stop["departure_time_seconds"] = 25 * 3600 + offset
+    # Vehicle passed stop 1 closely 16 min early (t=240) during a prior arrival, drifted outside 250 m
+    # at t=600 (forcing lower=600), and departed on time through stop 1 at t=1200 -> stop 2 at t=1260.
+    pings = [
+        _ping(230, 0.0),
+        _ping(250, 0.0),
+        _ping(600, 0.004),
+        _ping(1190, 0.0),
+        _ping(1210, 0.0),
+        _ping(1260, 0.006),
+        _ping(1320, 0.012),
+    ]
+    execution = _execution(
+        service_date=date(2026, 1, 14),
+        source_ping_start_time=BASE + timedelta(seconds=230),
+        ownership_interval_start_time=BASE + timedelta(seconds=600),
+        ownership_interval_end_time=BASE + timedelta(seconds=1320),
+        source_ping_end_time=BASE + timedelta(seconds=1320),
+    )
+
+    result = align_stop_crossings(execution, stops, pings)
+
+    first = result.passenger_arrivals[0]
+    assert first["stop_sequence"] == 1
+    assert first["actual_arrival_time"] == BASE + timedelta(seconds=1200)
+    assert "terminal_dwell_crossing" not in first["alignment_evidence"]
