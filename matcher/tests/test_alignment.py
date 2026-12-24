@@ -784,3 +784,149 @@ def test_sub_two_hour_layover_remains_one_shift_and_garage_break_does_not_mark_s
         ("c3", "uncertain", None),
         ("pm", "executed", "100"),
     ]
+
+
+def test_mid_shift_vehicle_swap_recovers_both_halves_including_overlapping_relief_handoff() -> None:
+    # Vehicle 100 runs c1 and delayed c2 (finishing at t=43); relief vehicle 200 departs on time for c3 at t=40.
+    c1, c2, c3, c4 = (
+        _shifted_course("c1", 1, 0),
+        _shifted_course("c2", 2, 20),
+        _shifted_course("c3", 3, 40),
+        _shifted_course("c4", 4, 60),
+    )
+    v100 = [
+        _ping(0, 0.0, vehicle="100", line="E-1"),
+        _ping(1, 0.01, vehicle="100", line="E-1"),
+        _ping(15, 0.02, vehicle="100", line="E-1"),
+        _ping(25, 0.0, vehicle="100", line="E-1"),
+        _ping(26, 0.01, vehicle="100", line="E-1"),
+        _ping(43, 0.02, vehicle="100", line="E-1"),
+    ]
+    v200 = [
+        _ping(39, 0.0, vehicle="200", line="E-1"),
+        _ping(40, 0.01, vehicle="200", line="E-1"),
+        _ping(55, 0.02, vehicle="200", line="E-1"),
+        _ping(60, 0.0, vehicle="200", line="E-1"),
+        _ping(61, 0.01, vehicle="200", line="E-1"),
+        _ping(75, 0.02, vehicle="200", line="E-1"),
+    ]
+    courses = [c1, c2, c3, c4]
+    evidence = [item for course in courses for item in _evidence(course, v100) + _evidence(course, v200)]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("c1", "executed", "100"),
+        ("c2", "executed", "100"),
+        ("c3", "executed", "200"),
+        ("c4", "executed", "200"),
+    ]
+
+
+def test_mid_shift_swap_rejects_vehicle_ping_pong_across_skipped_course() -> None:
+    # Vehicle 100 runs c1 and c3 (skipping c2); stray vehicle 200 on c2 must not trigger 100 -> 200 -> 100.
+    c1, c2, c3 = _shifted_course("c1", 1, 0), _shifted_course("c2", 2, 20), _shifted_course("c3", 3, 40)
+    v100 = [
+        _ping(0, 0.0, vehicle="100", line="E-1"),
+        _ping(1, 0.01, vehicle="100", line="E-1"),
+        _ping(2, 0.02, vehicle="100", line="E-1"),
+        _ping(40, 0.0, vehicle="100", line="E-1"),
+        _ping(41, 0.01, vehicle="100", line="E-1"),
+        _ping(42, 0.02, vehicle="100", line="E-1"),
+    ]
+    v200 = [
+        _ping(20, 0.0, vehicle="200", line="E-1"),
+        _ping(21, 0.01, vehicle="200", line="E-1"),
+        _ping(22, 0.02, vehicle="200", line="E-1"),
+    ]
+    courses = [c1, c2, c3]
+    evidence = [item for course in courses for item in _evidence(course, v100) + _evidence(course, v200)]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("c1", "executed", "100"),
+        ("c2", "missed", None),
+        ("c3", "executed", "100"),
+    ]
+
+
+def test_single_vehicle_path_beats_equal_count_swapped_path_even_with_worse_timing() -> None:
+    c1, c2 = _shifted_course("c1", 1, 0), _shifted_course("c2", 2, 20)
+    # Vehicle 100 runs both courses 5 min late; vehicle 200 runs only c2 exactly on time.
+    v100 = [
+        _ping(4, 0.0, vehicle="100", line="E-1"),
+        _ping(5, 0.01, vehicle="100", line="E-1"),
+        _ping(15, 0.02, vehicle="100", line="E-1"),
+        _ping(24, 0.0, vehicle="100", line="E-1"),
+        _ping(25, 0.01, vehicle="100", line="E-1"),
+        _ping(35, 0.02, vehicle="100", line="E-1"),
+    ]
+    v200 = [
+        _ping(19, 0.0, vehicle="200", line="E-1"),
+        _ping(20, 0.01, vehicle="200", line="E-1"),
+        _ping(30, 0.02, vehicle="200", line="E-1"),
+    ]
+    courses = [c1, c2]
+    evidence = [item for course in courses for item in _evidence(course, v100) + _evidence(course, v200)]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("c1", "executed", "100"),
+        ("c2", "executed", "100"),
+    ]
+
+
+def test_mid_shift_swap_marks_only_ambiguous_handoff_course_as_vehicle_change_signal() -> None:
+    # Vehicle 100 covers c1+c2 on time; vehicle 200 covers c2+c3 on time -> c2 is tied, c1 and c3 are settled.
+    c1, c2, c3 = _shifted_course("c1", 1, 0), _shifted_course("c2", 2, 20), _shifted_course("c3", 3, 40)
+    v100 = [
+        _ping(-1, 0.0, vehicle="100", line="E-1"),
+        _ping(0, 0.01, vehicle="100", line="E-1"),
+        _ping(10, 0.02, vehicle="100", line="E-1"),
+        _ping(19, 0.0, vehicle="100", line="E-1"),
+        _ping(20, 0.01, vehicle="100", line="E-1"),
+        _ping(30, 0.02, vehicle="100", line="E-1"),
+    ]
+    v200 = [
+        _ping(19, 0.0, vehicle="200", line="E-1"),
+        _ping(20, 0.01, vehicle="200", line="E-1"),
+        _ping(30, 0.02, vehicle="200", line="E-1"),
+        _ping(39, 0.0, vehicle="200", line="E-1"),
+        _ping(40, 0.01, vehicle="200", line="E-1"),
+        _ping(50, 0.02, vehicle="200", line="E-1"),
+    ]
+    courses = [c1, c2, c3]
+    evidence = [item for course in courses for item in _evidence(course, v100) + _evidence(course, v200)]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("c1", "executed", "100"),
+        ("c2", "vehicle_change_signal", None),
+        ("c3", "executed", "200"),
+    ]
+
+
+def test_same_vehicle_close_traversals_do_not_emit_vehicle_change_signal() -> None:
+    course = _shifted_course("c1", 1, 0)
+    pings = [_ping(0, 0.0, line="E-1"), _ping(1, 0.01, line="E-1"), _ping(2, 0.02, line="E-1")]
+    template = next(item for item in _evidence(course, pings) if item["candidate_kind"] == "candidate")
+    first = {
+        **template,
+        "traversal_id": "same-veh-a",
+        "departure_event_time": BASE + timedelta(seconds=10),
+        "destination_event_time": BASE + timedelta(minutes=10),
+    }
+    second = {
+        **template,
+        "traversal_id": "same-veh-b",
+        "departure_event_time": BASE + timedelta(seconds=20),
+        "destination_event_time": BASE + timedelta(minutes=10, seconds=10),
+    }
+
+    outcome = settle_duty([course], [first, second])[0]
+
+    assert outcome["execution_status"] == "executed"
+    assert outcome["vehicle_number"] == "100"
