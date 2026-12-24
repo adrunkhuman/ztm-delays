@@ -313,128 +313,163 @@ def _path_signature(path: dict[str, Any], ordered: list[dict[str, Any]]) -> tupl
 
 
 def _better_path(left: dict[str, Any], right: dict[str, Any], ordered: list[dict[str, Any]]) -> bool:
-    return (-left["executed"], -left["revisits_matched"], left["timing_cost"], _path_signature(left, ordered)) < (
+    return (
+        -left["executed"],
+        left["swaps"],
+        -left["revisits_matched"],
+        left["timing_cost"],
+        _path_signature(left, ordered),
+    ) < (
         -right["executed"],
+        right["swaps"],
         -right["revisits_matched"],
         right["timing_cost"],
         _path_signature(right, ordered),
     )
 
 
-def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    vehicles = sorted(
-        {
-            item["vehicle_number"]
-            for course in ordered
-            for item in by_trip[course["trip_id"]]
-            if item["candidate_kind"] == "candidate"
-        }
+def _vehicle_assignment(path: dict[str, Any], ordered: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (course["trip_id"], str(path["selected"][course["trip_id"]]["vehicle_number"]))
+        for course in ordered
+        if course["trip_id"] in path["selected"]
     )
-    paths: list[dict[str, Any]] = []
-    for vehicle in vehicles:
-        states: dict[tuple[str | None, float | None], dict[str, Any]] = {
-            (None, None): {
-                "selected": {},
-                "used_traversal_ids": frozenset(),
-                "previous_destination": None,
-                "delay": None,
-                "executed": 0,
-                "revisits_matched": 0,
-                "timing_cost": 0.0,
-            }
+
+
+def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    states: dict[tuple[tuple[tuple[str, str], ...], str | None, float | None], dict[str, Any]] = {
+        ((), None, None): {
+            "selected": {},
+            "used_traversal_ids": frozenset(),
+            "current_vehicle": None,
+            "used_vehicles": frozenset(),
+            "vehicle_segments": (),
+            "previous_departure": None,
+            "previous_destination": None,
+            "delay": None,
+            "executed": 0,
+            "swaps": 0,
+            "revisits_matched": 0,
+            "timing_cost": 0.0,
         }
-        for course in ordered:
-            next_states = dict(states)
-            candidates = sorted(
-                (
-                    item
-                    for item in by_trip[course["trip_id"]]
-                    if item["candidate_kind"] == "candidate"
-                    and item["vehicle_number"] == vehicle
-                    and _plausible_schedule_offset(course, item)
-                ),
-                key=lambda item: (item["origin_event_time"], str(item["traversal_id"])),
-            )
-            for state in states.values():
-                for candidate in candidates:
-                    traversal_id = str(candidate["traversal_id"])
-                    if traversal_id in state["used_traversal_ids"] or (
-                        state["previous_destination"] is not None
-                        and candidate["departure_event_time"] <= state["previous_destination"]
-                    ):
+    }
+    for course in ordered:
+        next_states = dict(states)
+        candidates = sorted(
+            (
+                item
+                for item in by_trip[course["trip_id"]]
+                if item["candidate_kind"] == "candidate" and _plausible_schedule_offset(course, item)
+            ),
+            key=lambda item: (item["vehicle_number"], item["origin_event_time"], str(item["traversal_id"])),
+        )
+        for state in states.values():
+            for candidate in candidates:
+                vehicle = str(candidate["vehicle_number"])
+                traversal_id = str(candidate["traversal_id"])
+                current_vehicle = state["current_vehicle"]
+                switching = current_vehicle is not None and vehicle != current_vehicle
+                if switching:
+                    # Monotonic vehicle segments only: once a shift swaps away from a vehicle,
+                    # do not bounce back to it later in the same shift.
+                    if vehicle in state["used_vehicles"]:
                         continue
-                    delay = (candidate["departure_event_time"] - course["scheduled_start_time"]).total_seconds()
                     if (
-                        state["delay"] is not None
-                        and state["previous_destination"] is not None
-                        and delay - state["delay"] > REANCHOR_DELAY_INCREASE_SECONDS
-                        and (candidate["origin_event_time"] - state["previous_destination"]).total_seconds()
-                        > REANCHOR_TERMINAL_ABSENCE_SECONDS
+                        state["previous_departure"] is not None
+                        and candidate["departure_event_time"] <= state["previous_departure"]
                     ):
                         continue
-                    timing_cost = state["timing_cost"] + abs(
-                        delay if state["delay"] is None else delay - state["delay"]
-                    )
-                    path = {
-                        "selected": {**state["selected"], course["trip_id"]: candidate},
-                        "used_traversal_ids": state["used_traversal_ids"] | {traversal_id},
-                        "previous_destination": candidate["destination_event_time"],
-                        "delay": delay,
-                        "executed": state["executed"] + 1,
-                        "revisits_matched": state["revisits_matched"] + int(candidate.get("revisit_count") or 0),
-                        "timing_cost": timing_cost,
-                    }
-                    key = (traversal_id, delay)
-                    if key not in next_states or _better_path(path, next_states[key], ordered):
-                        next_states[key] = path
-            # A skipped course deliberately retains timing, destination, and traversal state.
-            ranked_states = sorted(
-                next_states.items(),
-                key=lambda item: (
-                    -item[1]["executed"],
-                    -item[1]["revisits_matched"],
-                    item[1]["timing_cost"],
-                    _path_signature(item[1], ordered),
-                    str(item[0]),
-                ),
-            )
-            by_delay_bucket: dict[int | None, tuple[tuple[str | None, float | None], dict[str, Any]]] = {}
-            for item in ranked_states:
-                delay = item[1]["delay"]
-                bucket = None if delay is None else round(delay / DELAY_BUCKET_SECONDS)
-                by_delay_bucket.setdefault(bucket, item)
-            diverse = sorted(
-                by_delay_bucket.items(),
-                key=lambda item: (
-                    math.inf if item[0] is None else abs(item[0]),
-                    -item[1][1]["executed"],
-                    -item[1][1]["revisits_matched"],
-                    item[1][1]["timing_cost"],
-                    _path_signature(item[1][1], ordered),
-                ),
-            )[:DELAY_DIVERSE_STATES]
-            retained = [item for _, item in diverse]
-            retained_keys = {item[0] for item in retained}
-            retained.extend(item for item in ranked_states if item[0] not in retained_keys)
-            states = dict(retained[:MAX_PATH_STATES])
-        best = min(
-            states.values(),
-            key=lambda path: (
-                -path["executed"],
-                -path["revisits_matched"],
-                path["timing_cost"],
-                _path_signature(path, ordered),
+                elif traversal_id in state["used_traversal_ids"] or (
+                    state["previous_destination"] is not None
+                    and candidate["departure_event_time"] <= state["previous_destination"]
+                ):
+                    continue
+                delay = (candidate["departure_event_time"] - course["scheduled_start_time"]).total_seconds()
+                if (
+                    not switching
+                    and state["delay"] is not None
+                    and state["previous_destination"] is not None
+                    and delay - state["delay"] > REANCHOR_DELAY_INCREASE_SECONDS
+                    and (candidate["origin_event_time"] - state["previous_destination"]).total_seconds()
+                    > REANCHOR_TERMINAL_ABSENCE_SECONDS
+                ):
+                    continue
+                step_cost = abs(delay) if switching or state["delay"] is None else abs(delay - state["delay"])
+                vehicle_segments = (
+                    (*state["vehicle_segments"], (course["trip_id"], vehicle))
+                    if current_vehicle is None or switching
+                    else state["vehicle_segments"]
+                )
+                path = {
+                    "selected": {**state["selected"], course["trip_id"]: candidate},
+                    "used_traversal_ids": state["used_traversal_ids"] | {traversal_id},
+                    "current_vehicle": vehicle,
+                    "used_vehicles": state["used_vehicles"] | {vehicle},
+                    "vehicle_segments": vehicle_segments,
+                    "previous_departure": candidate["departure_event_time"],
+                    "previous_destination": candidate["destination_event_time"],
+                    "delay": delay,
+                    "executed": state["executed"] + 1,
+                    "swaps": state["swaps"] + (1 if switching else 0),
+                    "revisits_matched": state["revisits_matched"] + int(candidate.get("revisit_count") or 0),
+                    "timing_cost": state["timing_cost"] + step_cost,
+                }
+                key = (vehicle_segments, traversal_id, delay)
+                if key not in next_states or _better_path(path, next_states[key], ordered):
+                    next_states[key] = path
+        # A skipped course deliberately retains timing, destination, and traversal state.
+        ranked_states = sorted(
+            next_states.items(),
+            key=lambda item: (
+                -item[1]["executed"],
+                item[1]["swaps"],
+                -item[1]["revisits_matched"],
+                item[1]["timing_cost"],
+                _path_signature(item[1], ordered),
+                str(item[0]),
             ),
         )
-        if best["executed"]:
-            paths.append({**best, "vehicle_number": vehicle})
+        by_bucket: dict[
+            tuple[str | None, int, int | None],
+            tuple[tuple[tuple[tuple[str, str], ...], str | None, float | None], dict[str, Any]],
+        ] = {}
+        for item in ranked_states:
+            delay = item[1]["delay"]
+            bucket = None if delay is None else round(delay / DELAY_BUCKET_SECONDS)
+            by_bucket.setdefault((item[1]["current_vehicle"], item[1]["swaps"], bucket), item)
+        diverse = sorted(
+            by_bucket.items(),
+            key=lambda item: (
+                item[0][1],
+                math.inf if item[0][2] is None else abs(item[0][2]),
+                -item[1][1]["executed"],
+                -item[1][1]["revisits_matched"],
+                item[1][1]["timing_cost"],
+                _path_signature(item[1][1], ordered),
+            ),
+        )[:DELAY_DIVERSE_STATES]
+        retained = [item for _, item in diverse]
+        retained_keys = {item[0] for item in retained}
+        retained.extend(item for item in ranked_states if item[0] not in retained_keys)
+        states = dict(retained[:MAX_PATH_STATES])
 
+    # Deduplicate by per-course vehicle ownership so intra-vehicle traversal ties never emit vehicle_change_signal.
+    best_by_assignment: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
+    for path in states.values():
+        if not path["executed"]:
+            continue
+        assignment = _vehicle_assignment(path, ordered)
+        if assignment not in best_by_assignment or _better_path(path, best_by_assignment[assignment], ordered):
+            best_by_assignment[assignment] = path
+
+    paths = list(best_by_assignment.values())
     paths.sort(
         key=lambda path: (
             -path["executed"],
+            path["swaps"],
             -path["revisits_matched"],
             path["timing_cost"],
-            path["vehicle_number"],
+            _vehicle_assignment(path, ordered),
             _path_signature(path, ordered),
         )
     )
@@ -467,11 +502,22 @@ def _fill_winning_path_gaps(
             (selected[row["trip_id"]] for row in ordered[index + 1 :] if row["trip_id"] in selected),
             None,
         )
+        # Only fill gaps inside a single vehicle's segment, never across a mid-shift handoff boundary.
+        if preceding is not None and following is not None:
+            if preceding["vehicle_number"] != following["vehicle_number"]:
+                continue
+            owner_vehicle = preceding["vehicle_number"]
+        elif preceding is not None:
+            owner_vehicle = preceding["vehicle_number"]
+        elif following is not None:
+            owner_vehicle = following["vehicle_number"]
+        else:
+            continue
         candidates = [
             item
             for item in by_trip[course["trip_id"]]
             if item["candidate_kind"] == "candidate"
-            and item["vehicle_number"] == winning_path["vehicle_number"]
+            and item["vehicle_number"] == owner_vehicle
             and _plausible_schedule_offset(course, item)
             and str(item["traversal_id"]) not in used
             and (preceding is None or item["departure_event_time"] > preceding["destination_event_time"])
@@ -514,6 +560,8 @@ def _ambiguous_trip_ids(ordered: list[dict[str, Any]], paths: list[dict[str, Any
     for path in paths[1:]:
         if path["executed"] != winning_path["executed"]:
             break
+        if path["swaps"] != winning_path["swaps"]:
+            break
         if path["revisits_matched"] != winning_path["revisits_matched"]:
             break
         if path["timing_cost"] - winning_path["timing_cost"] > PATH_TIMING_TIE_SECONDS:
@@ -521,7 +569,9 @@ def _ambiguous_trip_ids(ordered: list[dict[str, Any]], paths: list[dict[str, Any
         for course in ordered:
             winner = winning_path["selected"].get(course["trip_id"])
             contender = path["selected"].get(course["trip_id"])
-            if winner != contender:
+            winner_vehicle = winner["vehicle_number"] if winner else None
+            contender_vehicle = contender["vehicle_number"] if contender else None
+            if winner_vehicle != contender_vehicle:
                 ambiguous_trip_ids.add(course["trip_id"])
     return ambiguous_trip_ids
 
