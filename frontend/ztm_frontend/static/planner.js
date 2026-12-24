@@ -319,12 +319,15 @@
   }
 
   // The results' polling filter: poll while the page is visible and a live card is in view.
-  window.plannerShouldRefresh = () =>
-    document.visibilityState === "visible" &&
-    [...document.querySelectorAll(".pl-card.live")].some((card) => {
+  window.plannerShouldRefresh = () => {
+    const list = document.querySelector("#pl-list")?.getBoundingClientRect();
+    if (!list || document.visibilityState !== "visible") return false;
+    const top = Math.max(0, list.top), bottom = Math.min(window.innerHeight, list.bottom);
+    return [...document.querySelectorAll(".pl-card.live")].some((card) => {
       const box = card.getBoundingClientRect();
-      return box.bottom > 0 && box.top < window.innerHeight;
+      return box.bottom > top && box.top < bottom;
     });
+  };
 
   document.addEventListener("htmx:before:swap", (event) => {
     const ctx = event.detail.ctx;
@@ -332,25 +335,40 @@
     if (ctx.sourceElement.matches(".pl-more") && ctx.sourceElement.closest("#pl-results")) growing = rowTops();
   });
 
-  // "Earlier" and "later" add cards around those in view: each kept row slides from where it was and the new ones
-  // fade in. The browser must not scroll to hold the old rows still, or earlier cards would arrive out of sight.
+  // "Earlier" and "later" add cards around those in view: the list scrolls to the new ones with some of the old still
+  // in sight, each kept row slides from where it was and the new ones fade in. The browser must not scroll too.
   const GROW_MS = 320;
   let growing = null;
-  const rows = () => [...document.querySelectorAll("#pl-results > *")];
+  const rows = () => [...document.querySelectorAll("#pl-list > *")];
+  const stillness = window.matchMedia("(prefers-reduced-motion: reduce)");
   function rowTops() {
-    document.documentElement.style.overflowAnchor = "none";
+    document.querySelector("#pl-list").style.overflowAnchor = "none";
     return new Map(rows().map((row) => [row, row.getBoundingClientRect().top]));
   }
   function slideRows(before) {
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    for (const row of still ? [] : rows()) {
+    const list = document.querySelector("#pl-list"), kept = rows().filter((row) => before.has(row));
+    if (kept.length) {
+      const top = list.getBoundingClientRect().top - list.scrollTop;
+      list.scrollTop = before.has(rows()[0]) ? kept.at(-1).getBoundingClientRect().bottom - top - list.clientHeight * 0.4
+        : kept[0].getBoundingClientRect().top - top - list.clientHeight * 0.6;
+    }
+    for (const row of stillness.matches ? [] : rows()) {
       const from = before.get(row);
       const shift = from === undefined ? 0 : from - row.getBoundingClientRect().top;
       const frames = from === undefined ? [{ opacity: 0, transform: "translateY(-0.6rem)" }, { opacity: 1, transform: "none" }]
         : shift ? [{ transform: `translateY(${shift}px)` }, { transform: "none" }] : null;
       if (frames) row.animate(frames, { duration: GROW_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" });
     }
-    setTimeout(() => { document.documentElement.style.overflowAnchor = ""; }, GROW_MS);
+    list.style.overflowAnchor = "";
+  }
+
+  // A new list starts with its best card in the middle.
+  let centred = null;
+  function centreBest() {
+    const list = document.querySelector("#pl-list"), best = list?.querySelector(".pl-card.best");
+    if (!best || list === centred) return;
+    centred = list;
+    list.scrollTop = best.offsetTop - (list.clientHeight - best.offsetHeight) / 2;
   }
 
   // The server never renders a card or stop list open, so the refresh's morph would close the reader's. htmx offers
@@ -608,16 +626,19 @@
       for (const card of document.querySelectorAll(".pl-card[open]")) draw(card);
     }
   });
-  document.addEventListener("htmx:after:swap", () => showSide());
+  document.addEventListener("htmx:after:swap", () => { centreBest(); showSide(); });
   document.addEventListener("htmx:before:cleanup", (event) => {
     if (side && event.target.contains(side.box)) dropSide();
   });
   document.addEventListener(
     "toggle",
     (event) => {
-      if (event.target.matches?.(".pl-card") && event.target.open) showSide();
+      if (!event.target.matches?.(".pl-card") || !event.target.open) return;
+      event.target.scrollIntoView({ block: "nearest", behavior: stillness.matches ? "auto" : "smooth" });
+      showSide();
     },
     true,
   );
+  centreBest();
   showSide();
 })();

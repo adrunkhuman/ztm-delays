@@ -370,9 +370,12 @@
     check(journeys().length === 0 && submissions === 0, 'refresh/typing submitted the form');
   }
 
-  // "Earlier" adds cards above those shown: the same elements slide down and the address follows.
+  // "Earlier" adds cards above those shown: the same elements slide down inside the scrolling list, the new and some
+  // of the old in sight, and the address follows.
   async function growing() {
     const more = document.querySelector('#pl-earlier'), old = [...document.querySelectorAll('.pl-card')];
+    const list = document.querySelector('#pl-list');
+    list.style.cssText = 'display: grid; overflow-y: auto; max-height: 300px';  // the fixture has no stylesheet
     old[0].open = true;
     const doc = new DOMParser().parseFromString(snapshots['results_' + lang], 'text/html');
     const added = doc.querySelector('.pl-card').cloneNode(true);
@@ -388,6 +391,11 @@
     check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');
     check(cards[1].open && !cards[0].open, 'growing lost the open card');
     check(cards.every(card => card.getAnimations().length === 1), 'cards did not slide');
+    await sleep(400);
+    const view = list.getBoundingClientRect();
+    const seen = card => card.getBoundingClientRect().bottom > view.top && card.getBoundingClientRect().top < view.bottom;
+    check(document.querySelector('#pl-list') === list && view.height <= 300, 'the list outgrew its box');
+    check(seen(cards[0]) && seen(cards[1]), 'growing scrolled the new or the old cards out of sight');
     check(new URL(location.href).searchParams.get('earlier') === '1', 'address does not follow the list');
     check(journeys().length === 0, 'growing loaded the whole page');
   }

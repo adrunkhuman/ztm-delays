@@ -47,6 +47,7 @@
     {# Always by departure, earliest first, around the best card for the time asked. #}
     {% if missed and results %}<p class="pl-missed">{{ (t.missed if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>{% endif %}
     {{ more('earlier') }}
+    <div id="pl-list" class="pl-list">
     {% for r in results %}
       {% if r.crossing %}<p class="pl-crossing" id="pl-crossing"><span>{{ (t.crossing_arrive if arriving else t.crossing_depart).format(time=time) }}</span></p>{% endif %}
       <details class="pl-card{% if r.live %} live{% endif %}{% if r.best %} best{% endif %}" id="pl-card-{{ r.key }}" data-key="{{ r.key }}"{% if r.best %} title="{{ t.best_arrive if arriving and not missed else t.best_depart }}"{% endif %}>
@@ -157,6 +158,7 @@
     {% else %}
       <p class="pl-empty">{{ (t.no_route_by if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>
     {% endfor %}
+    </div>
     {{ more('later') }}
   </section>
 {% elif searched %}

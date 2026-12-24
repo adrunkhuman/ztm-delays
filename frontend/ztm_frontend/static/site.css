@@ -2788,6 +2788,11 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     display: none;
   }
 
+  /* Below the form, down to the bottom of the window, like the map. */
+  .pl-with-map .pl-list {
+    max-height: max(24rem, calc(100svh - 25rem));
+  }
+
   /* The card the side map shows. */
   .pl-with-map .pl-card.mapped {
     border-color: var(--fg2);
@@ -3072,6 +3077,18 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   flex-direction: column;
   gap: 0.55rem;
   padding-top: 1.3rem;
+}
+
+/* The cards scroll between "earlier" and "later", so a longer list does not make a longer page. */
+.pl-list {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.55rem;
+  overflow-y: auto;
+  max-height: max(24rem, 80svh);
+  scrollbar-width: thin;
+  scrollbar-color: var(--dim) transparent;
 }
 
 .pl-more {
