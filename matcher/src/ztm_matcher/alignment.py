@@ -146,7 +146,8 @@ def extract_evidence(course: dict[str, Any], pings: list[dict[str, Any]]) -> lis
             and (episodes[origin_index + 1]["end"] - episodes[origin_index + 1]["start"]).total_seconds()
             <= MAX_REVISIT_DWELL_SECONDS
         ):
-            departure_index = origin_index + 2
+            # Depart at the first ping outside origin's radius so stop alignment retains a <=250 m predecessor.
+            departure_index = origin_index + 1
         else:
             continue
         origin_start = origin_episode["start"]
