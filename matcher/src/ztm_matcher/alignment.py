@@ -23,6 +23,7 @@ REPLACEMENT_MAX_EARLY_DEPARTURE_SECONDS = 30 * 60
 REPLACEMENT_MAX_LATE_DEPARTURE_SECONDS = 90 * 60
 MAX_TRAVERSAL_DURATION_OVERRUN_SECONDS = 45 * 60
 REPLACEMENT_MAX_TRAVERSAL_DURATION_OVERRUN_SECONDS = 90 * 60
+SHIFT_SPLIT_GAP_SECONDS = 2 * 60 * 60
 # Twice the widest plausible departure delay plus duration overrun, so trimming never removes a candidate.
 EVIDENCE_WINDOW_MARGIN_SECONDS = 6 * 60 * 60
 
@@ -324,8 +325,8 @@ def _candidate_paths(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict
     vehicles = sorted(
         {
             item["vehicle_number"]
-            for items in by_trip.values()
-            for item in items
+            for course in ordered
+            for item in by_trip[course["trip_id"]]
             if item["candidate_kind"] == "candidate"
         }
     )
@@ -525,12 +526,28 @@ def _ambiguous_trip_ids(ordered: list[dict[str, Any]], paths: list[dict[str, Any
     return ambiguous_trip_ids
 
 
-def settle_duty(courses: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Allocate a duty by comparing coherent, vehicle-specific paths."""
-    by_trip: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in evidence:
-        by_trip[item["trip_id"]].append(item)
-    ordered = sorted(courses, key=lambda row: (row["trip_order"], row["trip_id"]))
+def _split_duty_shifts(ordered: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Partition an ordered duty into shifts separated by multi-hour off-service gaps."""
+    if not ordered:
+        return []
+    shifts: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for course in ordered[1:]:
+        previous = shifts[-1][-1]
+        previous_end = previous.get("scheduled_end_time")
+        current_start = course.get("scheduled_start_time")
+        if (
+            previous_end is not None
+            and current_start is not None
+            and (current_start - previous_end).total_seconds() >= SHIFT_SPLIT_GAP_SECONDS
+        ):
+            shifts.append([course])
+        else:
+            shifts[-1].append(course)
+    return shifts
+
+
+def _settle_shift(ordered: list[dict[str, Any]], by_trip: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Allocate one contiguous duty shift by comparing coherent, vehicle-specific paths."""
     paths = _candidate_paths(ordered, by_trip)
     winning_path = paths[0] if paths else None
     selected = _fill_winning_path_gaps(ordered, by_trip, winning_path)
@@ -651,6 +668,18 @@ def settle_duty(courses: list[dict[str, Any]], evidence: list[dict[str, Any]]) -
                 else None,
             }
         )
+    return outcomes
+
+
+def settle_duty(courses: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Allocate a duty across its contiguous shifts by comparing coherent, vehicle-specific paths."""
+    by_trip: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in evidence:
+        by_trip[item["trip_id"]].append(item)
+    ordered = sorted(courses, key=lambda row: (row["trip_order"], row["trip_id"]))
+    outcomes: list[dict[str, Any]] = []
+    for shift in _split_duty_shifts(ordered):
+        outcomes.extend(_settle_shift(shift, by_trip))
     return outcomes
 
 

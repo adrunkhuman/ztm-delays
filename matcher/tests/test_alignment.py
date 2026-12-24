@@ -669,3 +669,118 @@ def test_overlapping_terminal_loop_still_aborts_on_origin_dwell_without_destinat
     ]
     candidates = [item for item in _evidence(course, pings) if item["candidate_kind"] == "candidate"]
     assert candidates == []
+
+
+def _shifted_course(trip_id: str, order: int, start_minutes: int, *, line: str = "E-1") -> dict[str, Any]:
+    return {
+        **_course(trip_id, order, line=line),
+        "scheduled_start_time": BASE + timedelta(minutes=start_minutes),
+        "scheduled_end_time": BASE + timedelta(minutes=start_minutes + 15),
+    }
+
+
+def test_split_shift_duty_matches_distinct_am_and_pm_vehicles_including_equal_length_shifts() -> None:
+    am1 = _shifted_course("am-1", 1, 0)
+    am2 = _shifted_course("am-2", 2, 20)
+    # 4 h 25 min garage break between AM end (t=35) and PM start (t=300).
+    pm1 = _shifted_course("pm-1", 3, 300)
+    pm2 = _shifted_course("pm-2", 4, 320)
+    am_pings = [
+        _ping(0, 0.0, vehicle="8451", line="E-1"),
+        _ping(1, 0.01, vehicle="8451", line="E-1"),
+        _ping(2, 0.02, vehicle="8451", line="E-1"),
+        _ping(20, 0.0, vehicle="8451", line="E-1"),
+        _ping(21, 0.01, vehicle="8451", line="E-1"),
+        _ping(22, 0.02, vehicle="8451", line="E-1"),
+    ]
+    pm_pings = [
+        _ping(300, 0.0, vehicle="3400", line="E-1"),
+        _ping(301, 0.01, vehicle="3400", line="E-1"),
+        _ping(302, 0.02, vehicle="3400", line="E-1"),
+        _ping(320, 0.0, vehicle="3400", line="E-1"),
+        _ping(321, 0.01, vehicle="3400", line="E-1"),
+        _ping(322, 0.02, vehicle="3400", line="E-1"),
+    ]
+    courses = [am1, am2, pm1, pm2]
+    evidence = [
+        item for course in courses for item in _evidence(course, am_pings) + _evidence(course, pm_pings)
+    ]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("am-1", "executed", "8451"),
+        ("am-2", "executed", "8451"),
+        ("pm-1", "executed", "3400"),
+        ("pm-2", "executed", "3400"),
+    ]
+
+
+def test_split_shift_preserves_same_shift_tie_without_blocking_other_shift() -> None:
+    am = _shifted_course("am-1", 1, 0)
+    pm = _shifted_course("pm-1", 2, 240)
+    am_a = [
+        _ping(0, 0.0, vehicle="100", line="E-1"),
+        _ping(1, 0.01, vehicle="100", line="E-1"),
+        _ping(2, 0.02, vehicle="100", line="E-1"),
+    ]
+    am_b = [
+        _ping(0, 0.0, vehicle="200", line="E-1"),
+        _ping(1, 0.01, vehicle="200", line="E-1"),
+        _ping(2, 0.02, vehicle="200", line="E-1"),
+    ]
+    pm_c = [
+        _ping(240, 0.0, vehicle="300", line="E-1"),
+        _ping(241, 0.01, vehicle="300", line="E-1"),
+        _ping(242, 0.02, vehicle="300", line="E-1"),
+    ]
+    courses = [am, pm]
+    evidence = [
+        item
+        for course in courses
+        for item in _evidence(course, am_a) + _evidence(course, am_b) + _evidence(course, pm_c)
+    ]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("am-1", "vehicle_change_signal", None),
+        ("pm-1", "executed", "300"),
+    ]
+
+
+def test_sub_two_hour_layover_remains_one_shift_and_garage_break_does_not_mark_skipped() -> None:
+    # 90-min gap (t=15..105) stays a single shift: vehicle 100 running 2 courses beats a stray vehicle 200.
+    c1 = _shifted_course("c1", 1, 0)
+    c2 = _shifted_course("c2", 2, 105)
+    c3 = _shifted_course("c3", 3, 125)
+    # 3 h garage break before pm (t=140..320); even when the same vehicle 100 returns for PM,
+    # unexecuted c3 at the end of AM must not be classified as "skipped" across the garage break.
+    pm = _shifted_course("pm", 4, 320)
+    v100 = [
+        _ping(0, 0.0, vehicle="100", line="E-1"),
+        _ping(1, 0.01, vehicle="100", line="E-1"),
+        _ping(2, 0.02, vehicle="100", line="E-1"),
+        _ping(105, 0.0, vehicle="100", line="E-1"),
+        _ping(106, 0.01, vehicle="100", line="E-1"),
+        _ping(107, 0.02, vehicle="100", line="E-1"),
+        _ping(320, 0.0, vehicle="100", line="E-1"),
+        _ping(321, 0.01, vehicle="100", line="E-1"),
+        _ping(322, 0.02, vehicle="100", line="E-1"),
+    ]
+    v200 = [
+        _ping(105, 0.0, vehicle="200", line="E-1"),
+        _ping(106, 0.01, vehicle="200", line="E-1"),
+        _ping(107, 0.02, vehicle="200", line="E-1"),
+    ]
+    courses = [c1, c2, c3, pm]
+    evidence = [item for course in courses for item in _evidence(course, v100) + _evidence(course, v200)]
+
+    outcomes = settle_duty(courses, evidence)
+
+    assert [(row["trip_id"], row["execution_status"], row["vehicle_number"]) for row in outcomes] == [
+        ("c1", "executed", "100"),
+        ("c2", "executed", "100"),
+        ("c3", "uncertain", None),
+        ("pm", "executed", "100"),
+    ]
