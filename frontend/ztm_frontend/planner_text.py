@@ -32,7 +32,7 @@ TEXT: dict[str, dict[str, object]] = {
         "date": "Date",
         "time": "Time",
         "mode": "Leave after or arrive by",
-        "mode_depart": "Leave after",
+        "mode_depart": "Leave",
         "mode_arrive": "Arrive by",
         "today": "Today",
         "tomorrow": "Tomorrow",
@@ -42,6 +42,8 @@ TEXT: dict[str, dict[str, object]] = {
         "results": "Connections",
         "earlier": "Earlier routes",
         "later": "Later routes",
+        "later_beyond": "Later routes, arriving after {time}",
+        "no_more": "No more connections from {origin} to {destination}.",
         "leave_at": "Leave at",
         "be_at_stop": "At the stop",
         "from_stop": "from",
@@ -96,8 +98,8 @@ TEXT: dict[str, dict[str, object]] = {
         "date": "Dzień",
         "time": "Godzina",
         "mode": "Odjazd po lub przyjazd do",
-        "mode_depart": "Odjazd po",
-        "mode_arrive": "Przyjazd do",
+        "mode_depart": "Odjazd",
+        "mode_arrive": "Przyjazd",
         "today": "Dziś",
         "tomorrow": "Jutro",
         "weekdays": ("pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."),
@@ -106,6 +108,8 @@ TEXT: dict[str, dict[str, object]] = {
         "results": "Połączenia",
         "earlier": "Wcześniejsze połączenia",
         "later": "Późniejsze połączenia",
+        "later_beyond": "Późniejsze połączenia, z przyjazdem po {time}",
+        "no_more": "Brak dalszych połączeń {origin} → {destination}.",
         "leave_at": "Wyjdź o",
         "be_at_stop": "Na przystanku",
         "from_stop": "z przystanku",
@@ -170,10 +174,10 @@ def point_label(name: str, lang: str) -> str:
 
 
 def day_label(day: date, today: date, lang: str) -> str:
-    """Date option text, day before month: 'Today, Sun 4 Oct' or 'Dziś, niedz. 4.10'."""
+    """Date option text, short enough for a phone: 'Today', 'Sun 4 Oct' or 'niedz. 4.10'."""
     text = TEXT[lang]
     weekday = text["weekdays"][day.weekday()]  # type: ignore[index]
     months = text["months"]
     label = f"{weekday} {day.day} {months[day.month - 1]}" if months else f"{weekday} {day.day}.{day.month:02d}"  # type: ignore[index]
     relative = {0: text["today"], 1: text["tomorrow"]}.get((day - today).days)
-    return f"{relative}, {label}" if relative else label
+    return str(relative) if relative else label

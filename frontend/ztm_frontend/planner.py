@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import unicodedata
 from bisect import bisect_right
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ztm_frontend import journey, live, live_times, route_cache
@@ -34,7 +34,6 @@ from ztm_frontend.db import fetch_all, fetch_one
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from datetime import datetime
     from pathlib import Path
 
 RESULTS = 6
@@ -42,7 +41,6 @@ EXTRA_CANDIDATES = 2  # unbeaten journeys beyond RESULTS: a later one can still 
 SUGGESTIONS = 8
 MIN_QUERY_LENGTH = 2
 DAY_SECONDS = 86_400
-EARLIER_STEP_SECONDS = 30 * 60
 TIMETABLE_FLAG_SECONDS = 120  # expected times at least this far from the timetable get a marker
 SUMMARY_CHANGE_WALK_MINUTES = 5  # a walk between rides needs more than this to show in the card summary
 SHORT_CHANGE_WALK_M = 100  # a shorter walk between rides is told on the boarding stop, not as its own row
@@ -98,6 +96,23 @@ def resolve_stop_group(path: Path, stop_group_id: str | None, typed: str | None)
     return chosen
 
 
+def stop_locations(path: Path, stop_group_ids: list[str]) -> dict[str, dict[str, float]]:
+    """The middle of each group's posts, to show on the map; routing still uses every post."""
+    if not stop_group_ids or not _has_table(path, "planner_stop_post"):
+        return {}
+    rows = fetch_all(
+        path,
+        """
+        select g.id, avg(p.lat) as lat, avg(p.lon) as lon
+        from (select unnest(?::varchar[]) as id) g join planner_stop_post p on starts_with(p.stop_id, g.id)
+        where p.lat is not null and p.lon is not null
+        group by g.id
+        """,
+        [stop_group_ids],
+    )
+    return {row["id"]: {"lat": round(row["lat"], 6), "lon": round(row["lon"], 6)} for row in rows}
+
+
 def connections(
     path: Path, origin: str | journey.Point, destination: str | journey.Point, day: date, after_sod: int
 ) -> list[dict[str, Any]]:
@@ -134,82 +149,162 @@ def search(  # noqa: PLR0913
         lambda: journey.plan(net, origin, destination, after_sod, limit, useful=useful),
     )
     shown, hidden = results[:RESULTS], results[RESULTS:]
-    later = None
-    if shown:
-        # The form searches whole minutes: advance past the last raw boarding deadline, unless that would skip
-        # an unshown journey leaving in the same minute (the page then starts there, repeating that minute's cards).
-        last = _floor_minute(shown[-1].depart)
-        later = last if hidden and _floor_minute(hidden[0].depart) == last > after_sod else last + 60
+    later = _next_minute(shown, hidden, after_sod) if shown else None
     return _cards(path, shown, origin, destination, day, current), later
 
 
-class ArriveBy(NamedTuple):
-    """Cards for a deadline, latest departure first."""
+def _next_minute(shown: list[journey.Journey], hidden: list[journey.Journey], start: int) -> int:
+    """Where the page after shown starts.
+
+    The form searches whole minutes: advance past the last raw boarding deadline, unless that would skip an unshown
+    journey leaving in the same minute (the page then starts there, repeating that minute's cards).
+    """
+    last = _floor_minute(shown[-1].depart)
+    return last if hidden and _floor_minute(hidden[0].depart) == last > start else last + 60
+
+
+def _previous_minute(shown: list[journey.Journey], hidden: list[journey.Journey], end: int) -> int | None:
+    """Where the page before shown ends, by the same rule; None with nothing before it."""
+    if not hidden:
+        return None
+    first = _floor_minute(shown[0].depart)
+    return first + 60 if _floor_minute(hidden[-1].depart) == first and first + 60 < end else first
+
+
+class Page(NamedTuple):
+    """Cards by departure and how to browse on. Times are seconds from day's midnight."""
 
     cards: list[dict[str, Any]]
-    day: date  # the service day the cards' times count from
-    before: int | None  # where the page of earlier departures ends; None without any
-    missed: bool  # nothing holds the deadline: the only card is the earliest arrival after it
+    day: date
+    time: int  # what the form shows: every card leaves after it, or arrives by it
+    earlier: int | None  # departures before it are on the previous page
+    later: int | None  # departures from it on are on the next page
+    missed: bool = False  # nothing holds the deadline: the only card is the earliest arrival after it
+    beyond: bool = False  # the next page has only arrivals after the deadline
+
+
+def _seconds(at: datetime, day: date) -> int:
+    return round((at - datetime.combine(day, time())).total_seconds())
+
+
+def _back_day(at: datetime, dates: Sequence[date]) -> date:
+    """The day whose network has the hours before at: soon after midnight the previous one, with its evening."""
+    previous = at.date() - timedelta(days=1)
+    return previous if _seconds(at, at.date()) < journey.PROFILE_SPAN_S and previous in dates else at.date()
+
+
+def _live_network(path: Path, day: date, now: datetime | None) -> tuple[journey.Network, live_times.LiveView | None]:
+    net = journey.network(path, day)
+    current = live_times.latest(path, net, day, now) if now is not None else None
+    return (current.net if current is not None else net), current
+
+
+def search_before(  # noqa: PLR0913
+    path: Path,
+    origin: str | journey.Point,
+    destination: str | journey.Point,
+    before: datetime,
+    dates: Sequence[date],
+    now: datetime | None = None,
+) -> Page:
+    """The last journeys leaving before a time: the page before a departure search."""
+    day = _back_day(before, dates)
+    end = _seconds(before, day)
+    net, current = _live_network(path, day, now)
+    limit, useful = RESULTS + EXTRA_CANDIDATES, _unbeaten
+    found = route_cache.get(
+        net,
+        ("back", origin, destination, end, limit, useful),
+        lambda: journey.plan_back(net, origin, destination, limit, useful, before=end, not_before=0),
+    )
+    shown, hidden = found[-RESULTS:], found[:-RESULTS]
+    return Page(
+        _cards(path, shown, origin, destination, day, current),
+        day,
+        _floor_minute(shown[0].depart) if shown else end,
+        _previous_minute(shown, hidden, end),
+        end,
+    )
 
 
 def search_arrive_by(  # noqa: PLR0913
     path: Path,
     origin: str | journey.Point,
     destination: str | journey.Point,
-    day: date,
-    by: int,
-    *,
-    before: int | None = None,
+    by: datetime,
+    dates: Sequence[date],
     now: datetime | None = None,
-    dates: Sequence[date] = (),
-) -> ArriveBy:
-    """Journeys that arrive by the deadline even if the vehicles run late, latest departure first.
+    *,
+    before: datetime | None = None,
+    after: datetime | None = None,
+) -> Page:
+    """The last journeys that arrive by the deadline even if the vehicles run late.
 
-    before (a time of day) continues an earlier page. With now, nothing leaves in the past and today's trips follow
-    the live positions. dates are the days to plan for: a deadline soon after midnight is searched on the previous one,
-    whose network also has the evening trips before it.
+    before or after continues the list from another page. Past the last journey that holds the deadline, after moves
+    the deadline to the late-case arrivals of the journeys it shows. With now, nothing leaves in the past.
     """
-    previous = day - timedelta(days=1)
-    if by < journey.PROFILE_SPAN_S and previous in dates:
-        day, by = previous, by + DAY_SECONDS
-        before = before + DAY_SECONDS if before is not None else None
-    if before is not None and before > by:
-        before -= DAY_SECONDS  # it left the evening before the deadline
-    not_before = now.hour * 3600 + now.minute * 60 if now is not None and now.date() == day else None
-    net = journey.network(path, day)
-    current = live_times.latest(path, net, day, now) if now is not None else None
-    if current is not None:
-        net = current.net
-    limit = RESULTS + EXTRA_CANDIDATES
-    useful = _unbeaten
+    day = after.date() if after is not None else _back_day(before or by, dates)
+    deadline = _seconds(by, day)
+    floor = now.hour * 3600 + now.minute * 60 if now is not None and now.date() == day else 0
+    net, current = _live_network(path, day, now)
+    limit, useful = RESULTS + EXTRA_CANDIDATES, _unbeaten
+
+    def leaving(start: int) -> list[journey.Journey]:
+        return route_cache.get(
+            net,
+            (origin, destination, start, limit, useful),
+            lambda: journey.plan(net, origin, destination, start, limit, useful=useful),
+        )
+
+    def page(shown: list[journey.Journey], **browse: Any) -> Page:  # noqa: ANN401 - Page's own fields
+        return Page(_cards(path, shown, origin, destination, day, current), day, **browse)
+
+    if after is not None:
+        start = max(_seconds(after, day), floor)
+        found = route_cache.get(
+            net,
+            ("by", origin, destination, start, deadline, limit, useful),
+            lambda: journey.plan(
+                net,
+                origin,
+                destination,
+                start,
+                limit,
+                useful=lambda front: useful([j for j in front if j.arrive_late <= deadline]),
+                until=deadline,
+            ),
+        )
+        shown, hidden = found[:RESULTS], found[RESULTS:]
+        if not shown:
+            found = leaving(start)
+            # The form cannot show a deadline past the published days.
+            shown = [j for j in found[:RESULTS] if day + timedelta(days=j.arrive_late // DAY_SECONDS) in dates]
+            deadline = max((_ceil_minute(j.arrive_late) for j in shown), default=deadline)
+            hidden = [j for j in found[RESULTS:] if j.arrive_late <= deadline]
+        return page(
+            shown,
+            time=deadline,
+            earlier=start if start > floor else None,
+            later=_next_minute(shown, hidden, start) if shown else None,
+            beyond=not hidden,
+        )
+
+    end = _seconds(before, day) if before is not None else None
     found = route_cache.get(
         net,
-        ("arrive", origin, destination, by, before, not_before, limit, useful),
-        lambda: journey.plan_arrive_by(
-            net, origin, destination, by, limit, useful=useful, before=before, not_before=not_before
-        ),
+        ("back", origin, destination, deadline, end, floor, limit, useful),
+        lambda: journey.plan_back(net, origin, destination, limit, useful, by=deadline, before=end, not_before=floor),
     )
-    # Stable: journeys leaving in the same minute stay by usual arrival.
-    results = sorted(found, key=lambda j: -_floor_minute(j.depart))
-    shown, hidden = results[:RESULTS], results[RESULTS:]
-    if not shown and before is None:
+    shown, hidden = found[-RESULTS:], found[:-RESULTS]
+    earlier = _previous_minute(shown, hidden, end if end is not None else deadline)
+    if end is not None:
+        return page(shown, time=deadline, earlier=earlier, later=end)
+    if missed := not shown:
         # Leaving any earlier and still arriving late would be a longer journey than the router offers.
-        after = max(by - journey.MAX_JOURNEY_S, not_before if not_before is not None else -DAY_SECONDS)
-        late = route_cache.get(
-            net,
-            (origin, destination, after, limit, useful),
-            lambda: journey.plan(net, origin, destination, after, limit, useful=useful),
-        )
+        late = leaving(max(deadline - journey.MAX_JOURNEY_S, floor))
         shown = sorted(late, key=lambda j: (j.arrive_late, -j.depart))[:1]
-        return ArriveBy(_cards(path, shown, origin, destination, day, current), day, None, missed=True)
-    earlier = None
-    if hidden:
-        # Pages end at whole minutes: repeat the last card's minute if an unshown journey leaves in it, unless the
-        # page would then not move.
-        last = _floor_minute(shown[-1].depart)
-        repeat = _floor_minute(hidden[0].depart) == last and last + 60 < (before if before is not None else by)
-        earlier = last + 60 if repeat else last
-    return ArriveBy(_cards(path, shown, origin, destination, day, current), day, earlier, missed=False)
+    later = _next_minute(shown, [], 0) if shown else None
+    return page(shown, time=deadline, earlier=earlier, later=later, missed=missed, beyond=True)
 
 
 def _cards(  # noqa: PLR0913
@@ -657,11 +752,6 @@ def differs_from_timetable(expected: float, scheduled: float) -> bool:
     return abs(expected - scheduled) >= TIMETABLE_FLAG_SECONDS
 
 
-def earlier_after(after_sod: int) -> int:
-    """Search start for the 'earlier' link."""
-    return max(0, after_sod - EARLIER_STEP_SECONDS)
-
-
 def clock(sod: float | None) -> str:
     """HH:MM for seconds after midnight; times past midnight wrap."""
     if sod is None:
@@ -722,42 +812,88 @@ def get_page(
     results: list[dict[str, Any]] = []
     later = None
     arriving = args.get("mode") == "arrive"
-    before = parse_clock(args.get("before"), -1) if arriving else -1
-    arrive_by = None
+    at = datetime.combine(day, time()) + timedelta(seconds=after)  # the form's date and time
+    before, onward = (_cursor(args.get(key), dates) for key in ("before", "after"))
+    page = None
     if origin and destination:
         start, end = _router_endpoint(origin), _router_endpoint(destination)
         if start != end and arriving:
-            arrive_by = search_arrive_by(
-                path, start, end, day, after, before=before if before >= 0 else None, now=now, dates=dates
-            )
-            results = arrive_by.cards
+            page = search_arrive_by(path, start, end, at, dates, now, before=before, after=None if before else onward)
+        elif start != end and before is not None:
+            page = search_before(path, start, end, before, dates, now)
         elif start != end:
             results, later = search(path, start, end, day, after, now)
-    next_day = day + timedelta(days=1)
-    later_date = next_day if later is not None and later >= DAY_SECONDS and next_day in dates else None
-    later_time = clock(later) if later is not None and (later < DAY_SECONDS or later_date is not None) else None
+    if page is not None:
+        results = page.cards
+        links = _page_links(page, dates, arriving=arriving)
+        at = datetime.combine(page.day, time()) + timedelta(seconds=page.time)
+    else:
+        links = _departure_links(at, later, dates)
     return {
         "dates": dates,
         "today": today,
-        "day": day,
-        "time": clock(after),
+        "day": at.date(),
+        "time": f"{at:%H:%M}",
         "origin": origin,
         "destination": destination,
         "endpoint_args": endpoint_args,
         "results": results,
-        # Arrive-by pages keep the deadline and end at a departure time instead.
         "arriving": arriving,
         "mode_args": {"mode": "arrive"} if arriving else {},
-        "before": clock(before) if before >= 0 else None,
-        "earlier_before": clock(arrive_by.before) if arrive_by and arrive_by.before is not None else None,
-        "missed": bool(arrive_by and arrive_by.missed),
-        "trip_day": arrive_by.day if arrive_by else day,
-        "earlier_time": clock(earlier_after(after)) if after > 0 and results and not arriving else None,
-        "later_time": later_time,
-        "later_date": later_date,
+        "links": links,
+        # The live refresh repeats this page.
+        "browse_args": {
+            key: args[key] for key, used in (("before", before), ("after", onward if arriving else None)) if used
+        },
+        "browsed": before is not None or (arriving and onward is not None),
+        "missed": page is not None and page.missed,
+        "beyond": page is not None and page.beyond,
+        "trip_day": page.day if page is not None else day,
         "searched": any(args.get(key) for key in ("from", "q_from", "to", "q_to"))
         or any(key in args for key in ("from_lat", "from_lon", "to_lat", "to_lon")),
     }
+
+
+def _departure_links(at: datetime, later: int | None, dates: Sequence[date]) -> dict[str, dict[str, str]]:
+    """Where a departure search continues: before its start, and from where its cards end."""
+    if later is None:
+        return {}
+    links = {}
+    if at > datetime.combine(dates[0], time()):  # nothing is published before it
+        links["earlier"] = {**_when(at), "before": at.isoformat(timespec="minutes")}
+    to = datetime.combine(at.date(), time()) + timedelta(seconds=later)
+    if to.date() in dates:
+        links["later"] = _when(to)
+    return links
+
+
+def _page_links(page: Page, dates: Sequence[date], *, arriving: bool) -> dict[str, dict[str, str]]:
+    """Link arguments for the pages before and after this one, where the published days have them."""
+    midnight = datetime.combine(page.day, time())
+    links = {}
+    for name, key, cursor in (("earlier", "before", page.earlier), ("later", "after", page.later)):
+        to = midnight + timedelta(seconds=cursor) if cursor is not None else None
+        if to is None or to.date() not in dates:
+            continue
+        if name == "later" and not arriving:
+            links[name] = _when(to)  # leaving after a time is what the form itself searches
+        else:
+            links[name] = {**_when(midnight + timedelta(seconds=page.time)), key: to.isoformat(timespec="minutes")}
+    return links
+
+
+def _when(at: datetime) -> dict[str, str]:
+    """The form's date and time as link arguments."""
+    return {"date": at.date().isoformat(), "time": f"{at:%H:%M}"}
+
+
+def _cursor(text: str | None, dates: Sequence[date]) -> datetime | None:
+    """A page boundary from a link (``YYYY-MM-DDTHH:MM``), or None if malformed or outside the published days."""
+    try:
+        at = datetime.strptime(text or "", "%Y-%m-%dT%H:%M")  # noqa: DTZ007 - service time, like the artifact's
+    except ValueError:
+        return None
+    return at if at.date() in dates else None
 
 
 def resolve_endpoint(path: Path, args: dict[str, str], field: str) -> dict[str, Any] | None:
@@ -769,7 +905,8 @@ def resolve_endpoint(path: Path, args: dict[str, str], field: str) -> dict[str, 
             return None
         name = (args.get(f"q_{field}") or "").strip() or f"{point.lat:g}, {point.lon:g}"
         return {"kind": "point", "name": name, "stop_group_id": None, "lat": point.lat, "lon": point.lon}
-    return resolve_stop_group(path, args.get(field), args.get(f"q_{field}"))
+    stop = resolve_stop_group(path, args.get(field), args.get(f"q_{field}"))
+    return {**stop, "at": stop_locations(path, [stop["stop_group_id"]]).get(stop["stop_group_id"])} if stop else None
 
 
 def _router_endpoint(endpoint: dict[str, Any]) -> str | journey.Point:

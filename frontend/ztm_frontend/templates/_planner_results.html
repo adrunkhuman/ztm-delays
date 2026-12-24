@@ -2,8 +2,8 @@
   {% if on %}<span class="pl-flag" title="{{ t.timetable }} {{ scheduled|clock }}" aria-label="{{ t.differs }} {{ scheduled|clock }}">!</span>{% endif %}
 {%- endmacro %}
 
-{% macro planner_href(time_value, date_value=day) -%}
-  {{ url_for('planner_page', date=date_value, time=time_value, **dict(mode_args, **endpoint_args)) }}
+{% macro planner_href(link) -%}
+  {{ url_for('planner_page', **dict(link, **dict(mode_args, **endpoint_args))) }}
 {%- endmacro %}
 
 {% macro pill(mode, line) -%}
@@ -36,12 +36,11 @@
   {# While a live card is on screen, the cards refresh every minute. The morph keeps the existing cards, so open
      ones stay open (planner.js), and matches them by id, so a card that left the list does not pass its state on. #}
   <section id="pl-results" class="pl-results{% if arriving %} arriving{% endif %}" aria-label="{{ t.results }}"
-    {%- if live_results %} hx-get="{{ url_for('planner_results', date=day, time=time, before=before, lang=lang, **dict(mode_args, **endpoint_args)) }}" hx-trigger="every 60s [plannerShouldRefresh()]"
+    {%- if live_results %} hx-get="{{ url_for('planner_results', date=day, time=time, lang=lang, **dict(browse_args, **dict(mode_args, **endpoint_args))) }}" hx-trigger="every 60s [plannerShouldRefresh()]"
     hx-swap="outerMorph"{% endif %}>
-    {# Arrive-by lists the latest departure first, so its earlier routes follow the cards. #}
-    {% if arriving and before %}<a class="pl-more" href="{{ planner_href(time) }}">{{ t.later }}</a>{% endif %}
+    {# Always by departure, earliest first: earlier routes continue above, later ones below. #}
+    {% if links.earlier %}<a class="pl-more" href="{{ planner_href(links.earlier) }}">{{ t.earlier }}</a>{% endif %}
     {% if missed and results %}<p class="pl-missed">{{ t.missed.format(time=time) }}</p>{% endif %}
-    {% if earlier_time %}<a class="pl-more" href="{{ planner_href(earlier_time) }}">{{ t.earlier }}</a>{% endif %}
     {% for r in results %}
       <details class="pl-card{% if r.live %} live{% endif %}" id="pl-card-{{ r.key }}" data-key="{{ r.key }}">
         <summary class="pl-summary">
@@ -149,10 +148,9 @@
         </ol>
       </details>
     {% else %}
-      <p class="pl-empty">{{ (t.no_route_by if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>
+      <p class="pl-empty">{{ (t.no_more if browsed else t.no_route_by if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>
     {% endfor %}
-    {% if earlier_before %}<a class="pl-more" href="{{ url_for('planner_page', date=day, time=time, before=earlier_before, **dict(mode_args, **endpoint_args)) }}">{{ t.earlier }}</a>{% endif %}
-    {% if later_time %}<a class="pl-more" href="{{ planner_href(later_time, later_date or day) }}">{{ t.later }}</a>{% endif %}
+    {% if links.later %}<a class="pl-more" href="{{ planner_href(links.later) }}">{{ t.later_beyond.format(time=time) if beyond else t.later }}</a>{% endif %}
   </section>
 {% elif searched %}
   <p class="pl-empty">{{ t.choose }}</p>

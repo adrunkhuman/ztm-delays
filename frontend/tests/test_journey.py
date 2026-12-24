@@ -1021,13 +1021,17 @@ def test_arrive_by_is_the_front_of_searches_holding_the_deadline(
         net = _network(*trips, walks=walks)
         by = rng.randrange(300, 1000)
         expected = _front_by(net, 1000, by)
-        planned = journey.plan_arrive_by(net, "O", "D", by, results=100)
+        planned = journey.plan_back(net, "O", "D", results=100, by=by)
         assert [(j.depart, j.arrive_late, j.vehicles) for j in planned] == expected
         for result in planned:
             _assert_feasible(net, result)
         # An earlier page and a floor only cut the same front.
-        cut = journey.plan_arrive_by(net, "O", "D", by, results=100, before=400, not_before=200)
+        cut = journey.plan_back(net, "O", "D", results=100, by=by, before=400, not_before=200)
         assert [(j.depart, j.arrive_late, j.vehicles) for j in cut] == [j for j in expected if 200 <= j[0] < 400]
+        # Without a deadline: what the whole list has before a departure.
+        earlier = journey.plan_back(net, "O", "D", results=100, before=400)
+        whole = _front_by(net, 1000, journey.INF)
+        assert [(j.depart, j.arrive_late, j.vehicles) for j in earlier] == [j for j in whole if j[0] < 400]
 
 
 def test_arrive_by_uses_the_late_case_and_filters_only_what_holds_the_deadline() -> None:
@@ -1042,10 +1046,10 @@ def test_arrive_by_uses_the_late_case_and_filters_only_what_holds_the_deadline()
         seen.append([_keys(j)[0] for j in found])
         return found[-1:]  # keeps only the latest departure: trip 2 would hide trip 1
 
-    assert [_keys(j) for j in journey.plan_arrive_by(net, "O", "D", 1000, 1, useful)] == [[2]]
+    assert [_keys(j) for j in journey.plan_back(net, "O", "D", 1, useful, by=1000)] == [[2]]
     seen.clear()
-    assert [_keys(j) for j in journey.plan_arrive_by(net, "O", "D", 999, 1, useful)] == [[1]]
+    assert [_keys(j) for j in journey.plan_back(net, "O", "D", 1, useful, by=999)] == [[1]]
     assert all(2 not in keys for keys in seen)
-    assert journey.plan_arrive_by(net, "O", "D", 799, 1) == []
-    assert journey.plan_arrive_by(net, "missing", "D", 999, 1) == []
-    assert journey.plan_arrive_by(net, "D", "O", 999, 1) == []
+    assert journey.plan_back(net, "O", "D", 1, by=799) == []
+    assert journey.plan_back(net, "missing", "D", 1, by=999) == []
+    assert journey.plan_back(net, "D", "O", 1, by=999) == []

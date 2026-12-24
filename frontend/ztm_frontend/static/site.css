@@ -3586,23 +3586,32 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     padding: 1rem 16px 0;
   }
 
+  /* One row: the native arrow and clock icons give way to the text; tapping still opens the pickers. */
   .pl-when {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.4rem;
+    gap: 0.3rem;
   }
 
   .pl-when select,
   .pl-when input {
-    min-width: 0;
-    width: 100%;
-    padding-inline: 0.4rem;
+    flex: none;
+    padding-inline: 0.45rem;
+    font-size: 0.75rem;
+    letter-spacing: -0.02em;
+  }
+
+  .pl-when select {
+    appearance: none;
+  }
+
+  .pl-when input::-webkit-calendar-picker-indicator {
+    display: none;
   }
 
   .pl-go {
-    padding-inline: 0.6rem;
+    min-width: 2.75rem;
+    justify-content: center;
+    padding-inline: 0.4rem;
     font-size: 0.8rem;
-    white-space: nowrap;
   }
 
   .pl-go span {
@@ -3627,6 +3636,30 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 
   .pl-arrival .pl-time {
     font-size: 1.1rem;
+  }
+}
+
+/* The narrowest phones: less padding, and the arrow alone when the button's word no longer fits. */
+@media (max-width: 350px) {
+  .pl-when {
+    gap: 0.2rem;
+  }
+
+  .pl-when select,
+  .pl-when input {
+    padding-inline: 0.25rem;
+  }
+
+  .pl-go {
+    min-width: 2.5rem;
+  }
+
+  .pl-go b {
+    display: none;
+  }
+
+  .pl-go span {
+    display: inline;
   }
 }
 

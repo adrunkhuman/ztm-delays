@@ -47,12 +47,21 @@
     }
   }
 
-  function choose(form, field, name, stopId, point, focus = true) {
+  // Where a chosen stop is, for the picker only: a stop is searched by its id, not by coordinates.
+  function stopLocation(input, at) {
+    for (const [key, value] of [["atLat", at?.lat], ["atLon", at?.lon]]) {
+      if (value) input.dataset[key] = value;
+      else delete input.dataset[key];
+    }
+  }
+
+  function choose(form, field, name, stopId, point, focus = true, at = null) {
     form.elements.namedItem(field).value = stopId || "";
     coordinates(form, field, point);
     const input = form.elements.namedItem(`q_${field}`);
     cancelSuggestions(input);
     input.value = name;
+    stopLocation(input, at);
     form.querySelector(`#pl-suggest-${field}`).replaceChildren();
     if (focus) input.focus();
   }
@@ -68,7 +77,8 @@
     if (suggestion) {
       const field = suggestion.dataset.field;
       const point = suggestion.dataset.lat ? { lat: Number(suggestion.dataset.lat), lon: Number(suggestion.dataset.lon) } : null;
-      choose(form, field, suggestion.querySelector(".pl-suggestion-name").textContent, suggestion.dataset.stopId, point);
+      choose(form, field, suggestion.querySelector(".pl-suggestion-name").textContent, suggestion.dataset.stopId, point, true,
+        { lat: suggestion.dataset.atLat, lon: suggestion.dataset.atLon });
     } else if (event.target.closest(".pl-swap")) {
       for (const input of form.querySelectorAll(".pl-input")) cancelSuggestions(input);
       for (const [from, to] of [["from", "to"], ["q_from", "q_to"], ["from_lat", "to_lat"], ["from_lon", "to_lon"]]) {
@@ -78,6 +88,10 @@
         [origin.value, destination.value] = [destination.value, origin.value];
         [origin.disabled, destination.disabled] = [destination.disabled, origin.disabled];
       }
+      const [origin, destination] = ["q_from", "q_to"].map((name) => form.elements.namedItem(name));
+      const { atLat: lat, atLon: lon } = origin.dataset;
+      stopLocation(origin, { lat: destination.dataset.atLat, lon: destination.dataset.atLon });
+      stopLocation(destination, { lat, lon });
       for (const suggestions of form.querySelectorAll(".pl-suggestions")) suggestions.replaceChildren();
     } else if (event.target.closest(".pl-locate")) {
       locate(form, event.target.closest(".pl-locate"));
@@ -94,6 +108,7 @@
       const field = event.target.name.slice(2);
       form.elements.namedItem(field).value = "";
       coordinates(form, field, null);
+      stopLocation(event.target, null);
       closePicker();
       cancelSuggestions(event.target);
       form.querySelector(`#pl-suggest-${field}`).replaceChildren();
@@ -270,10 +285,12 @@
     for (const field of ["from", "to"]) {
       const lat = form.elements.namedItem(`${field}_lat`);
       const lon = form.elements.namedItem(`${field}_lon`);
-      if (lat && lon && !lat.disabled && !lon.disabled) {
-        const point = { lat: Number(lat.value), lon: Number(lon.value) };
-        if (validPoint(point)) state.points[field] = { point, name: form.elements.namedItem(`q_${field}`).value, marker: null };
-      }
+      const input = form.elements.namedItem(`q_${field}`);
+      let point = null;
+      if (lat && lon && !lat.disabled && !lon.disabled) point = { lat: Number(lat.value), lon: Number(lon.value) };
+      // A stop shows where it is, and stays a stop until its marker or the map moves it.
+      else if (input.dataset.atLat) point = { lat: Number(input.dataset.atLat), lon: Number(input.dataset.atLon) };
+      if (point && validPoint(point)) state.points[field] = { point, name: input.value, marker: null };
     }
     selectPickerField(state, field);
     try {

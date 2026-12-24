@@ -52,12 +52,13 @@ def test_fragment_retains_pagination_and_lazy_stop_links(tmp_path: Path, monkeyp
     _assert_lazy_stops(client, fragment, [(1, "Łomianki", "Metro Marymont"), (-5, "Łomianki", "Metro Marymont")])
     links = re.findall(r'<a class="pl-more" href="([^"]+)"', fragment)
     assert len(links) == 2  # noqa: PLR2004 - earlier and later
-    for url, time in zip(links, ["06:30", "08:31"], strict=True):
+    for url, time, before in zip(links, ["07:00", "08:31"], [{"before": ["2026-09-23T07:00"]}, {}], strict=True):
         parsed = urlsplit(unescape(url))
         assert parsed.path == "/planner"  # pagination navigates to the full page
         assert parse_qs(parsed.query) == {
             "date": ["2026-09-23"],
             "time": [time],
+            **before,
             "from": ["1001"],
             "to": ["2002"],
             "q_from": ["Łomianki"],
