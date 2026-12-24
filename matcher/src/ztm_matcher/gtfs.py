@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
 import zipfile
 from collections import defaultdict
@@ -451,31 +452,67 @@ def chain_id(snapshot_id: str, service_date: date, source: str, source_id: str) 
     return hashlib.md5(value.encode(), usedforsecurity=False).hexdigest()
 
 
+def _closest_point_on_segment(
+    start: tuple[float, float], end: tuple[float, float], target_lat: float, target_lon: float
+) -> tuple[float, tuple[float, float]]:
+    """Return ``(distance_m, projected_point)`` from ``target`` to finite segment ``start -> end``."""
+    lat_rad = math.radians((start[0] + end[0] + target_lat) / 3)
+    scale_x = 111_320 * math.cos(lat_rad)
+    scale_y = 110_540.0
+    start_x, start_y = start[1] * scale_x, start[0] * scale_y
+    end_x, end_y = end[1] * scale_x, end[0] * scale_y
+    target_x, target_y = target_lon * scale_x, target_lat * scale_y
+    dx, dy = end_x - start_x, end_y - start_y
+    denominator = dx * dx + dy * dy
+    fraction = (
+        0.0
+        if denominator == 0
+        else max(0.0, min(1.0, ((target_x - start_x) * dx + (target_y - start_y) * dy) / denominator))
+    )
+    projected = (start[0] + fraction * (end[0] - start[0]), start[1] + fraction * (end[1] - start[1]))
+    distance = math.hypot(target_x - (start_x + fraction * dx), target_y - (start_y + fraction * dy))
+    return distance, projected
+
+
 def _slice_shape_to_endpoints(
     coords: list[tuple[float, float]], query: ShapeRevisitQuery
 ) -> list[tuple[float, float]]:
     """Trim technical prefix/suffix legs before counting passenger terminal revisits."""
-    if not coords or (not query.trim_origin and not query.trim_destination):
+    if len(coords) < 2 or (not query.trim_origin and not query.trim_destination):
         return coords
-    start = 0
+    scoped = coords
     if query.trim_origin:
-        origin_distances = [_distance_meters(lat, lon, query.origin_lat, query.origin_lon) for lat, lon in coords]
-        min_origin = min(origin_distances)
+        origin_segments = [
+            _closest_point_on_segment(start, end, query.origin_lat, query.origin_lon)
+            for start, end in zip(scoped, scoped[1:], strict=False)
+        ]
+        min_origin = min(distance for distance, _ in origin_segments)
         if min_origin <= TERMINAL_RADIUS_METERS:
             threshold = min_origin + ENDPOINT_SLICE_TOLERANCE_METERS
-            start = next(index for index, distance in enumerate(origin_distances) if distance <= threshold)
-    end = len(coords) - 1
-    if query.trim_destination and start < end:
-        destination_distances = [
-            _distance_meters(lat, lon, query.destination_lat, query.destination_lon) for lat, lon in coords[start:]
+            start_seg, (_, start_point) = next(
+                (index, item) for index, item in enumerate(origin_segments) if item[0] <= threshold
+            )
+            tail = scoped[start_seg + 1 :]
+            candidate = tail if tail and tail[0] == start_point else [start_point, *tail]
+            if len(candidate) >= 2:
+                scoped = candidate
+    if query.trim_destination and len(scoped) >= 2:
+        destination_segments = [
+            _closest_point_on_segment(start, end, query.destination_lat, query.destination_lon)
+            for start, end in zip(scoped, scoped[1:], strict=False)
         ]
-        min_destination = min(destination_distances)
+        min_destination = min(distance for distance, _ in destination_segments)
         if min_destination <= TERMINAL_RADIUS_METERS:
             threshold = min_destination + ENDPOINT_SLICE_TOLERANCE_METERS
-            end = start + max(index for index, distance in enumerate(destination_distances) if distance <= threshold)
-    if start >= end:
-        return coords
-    return coords[start : end + 1]
+            end_seg, (_, end_point) = max(
+                ((index, item) for index, item in enumerate(destination_segments) if item[0] <= threshold),
+                key=lambda entry: entry[0],
+            )
+            head = scoped[: end_seg + 1]
+            candidate = head if head and head[-1] == end_point else [*head, end_point]
+            if len(candidate) >= 2:
+                scoped = candidate
+    return scoped
 
 
 def _evaluate_shape_revisits(

@@ -235,6 +235,23 @@ def test_shape_terminal_revisits_trims_technical_prefix_and_suffix_turnarounds(t
         ["loop-and-suf", "52.0", "21.0200", "4"],
         ["loop-and-suf", "52.0", "21.0255", "5"],
         ["loop-and-suf", "52.0", "21.0223", "6"],
+        # Genuine passenger destination loop where the final stop sits mid-segment (~25 m from nearest vertices)
+        # while the earlier approach pass lands directly on a vertex (0 m), followed by a technical suffix.
+        ["midseg-loop-suf", "52.0", "21.0000", "1"],
+        ["midseg-loop-suf", "52.0", "21.0200", "2"],
+        ["midseg-loop-suf", "52.0", "21.0260", "3"],
+        ["midseg-loop-suf", "52.0", "21.0196", "4"],
+        ["midseg-loop-suf", "52.0", "21.0204", "5"],
+        ["midseg-loop-suf", "52.0", "21.0255", "6"],
+        ["midseg-loop-suf", "52.0", "21.0223", "7"],
+        # Technical prefix turnaround followed by a genuine passenger origin loop (mid-segment start).
+        ["loop-and-pre", "52.0", "20.9966", "1"],
+        ["loop-and-pre", "52.0", "20.9951", "2"],
+        ["loop-and-pre", "52.0", "20.9996", "3"],
+        ["loop-and-pre", "52.0", "21.0004", "4"],
+        ["loop-and-pre", "52.0", "21.0060", "5"],
+        ["loop-and-pre", "52.0", "21.0000", "6"],
+        ["loop-and-pre", "52.0", "21.0200", "7"],
     ]
     with zipfile.ZipFile(zip_path, "w") as archive:
         buf = io.StringIO()
@@ -250,6 +267,8 @@ def test_shape_terminal_revisits_trims_technical_prefix_and_suffix_turnarounds(t
             "tech-pre": {untrimmed, trimmed_pre},
             "tech-suf": {untrimmed, trimmed_suf},
             "loop-and-suf": {untrimmed, trimmed_suf},
+            "midseg-loop-suf": {untrimmed, trimmed_suf},
+            "loop-and-pre": {untrimmed, trimmed_pre},
         },
     )
 
@@ -259,3 +278,7 @@ def test_shape_terminal_revisits_trims_technical_prefix_and_suffix_turnarounds(t
     assert result[("tech-suf", trimmed_suf)] == (0, 0)
     assert result[("loop-and-suf", untrimmed)] == (0, 2)
     assert result[("loop-and-suf", trimmed_suf)] == (0, 1)
+    assert result[("midseg-loop-suf", untrimmed)] == (0, 2)
+    assert result[("midseg-loop-suf", trimmed_suf)] == (0, 1)
+    assert result[("loop-and-pre", untrimmed)] == (2, 0)
+    assert result[("loop-and-pre", trimmed_pre)] == (1, 0)
