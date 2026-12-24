@@ -46,6 +46,10 @@
         <select name="date" aria-label="{{ t.date }}">
           {% for d in dates %}<option value="{{ d }}" {% if d == day %}selected{% endif %}>{{ d|day_label(today, lang) }}</option>{% endfor %}
         </select>
+        <select name="mode" aria-label="{{ t.mode }}">
+          <option value="depart">{{ t.mode_depart }}</option>
+          <option value="arrive" {% if arriving %}selected{% endif %}>{{ t.mode_arrive }}</option>
+        </select>
         <input type="time" name="time" value="{{ time }}" aria-label="{{ t.time }}">
         <button class="pl-go" type="submit">{{ t.go }} <span aria-hidden="true">→</span></button>
       </div>

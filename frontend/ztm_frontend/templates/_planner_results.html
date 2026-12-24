@@ -3,7 +3,7 @@
 {%- endmacro %}
 
 {% macro planner_href(time_value, date_value=day) -%}
-  {{ url_for('planner_page', date=date_value, time=time_value, **endpoint_args) }}
+  {{ url_for('planner_page', date=date_value, time=time_value, **dict(mode_args, **endpoint_args)) }}
 {%- endmacro %}
 
 {% macro pill(mode, line) -%}
@@ -35,9 +35,12 @@
   {% set live_results = results|selectattr('live')|list %}
   {# While a live card is on screen, the cards refresh every minute. The morph keeps the existing cards, so open
      ones stay open (planner.js), and matches them by id, so a card that left the list does not pass its state on. #}
-  <section id="pl-results" class="pl-results" aria-label="{{ t.results }}"
-    {%- if live_results %} hx-get="{{ url_for('planner_results', date=day, time=time, lang=lang, **endpoint_args) }}" hx-trigger="every 60s [plannerShouldRefresh()]"
+  <section id="pl-results" class="pl-results{% if arriving %} arriving{% endif %}" aria-label="{{ t.results }}"
+    {%- if live_results %} hx-get="{{ url_for('planner_results', date=day, time=time, before=before, lang=lang, **dict(mode_args, **endpoint_args)) }}" hx-trigger="every 60s [plannerShouldRefresh()]"
     hx-swap="outerMorph"{% endif %}>
+    {# Arrive-by lists the latest departure first, so its earlier routes follow the cards. #}
+    {% if arriving and before %}<a class="pl-more" href="{{ planner_href(time) }}">{{ t.later }}</a>{% endif %}
+    {% if missed and results %}<p class="pl-missed">{{ t.missed.format(time=time) }}</p>{% endif %}
     {% if earlier_time %}<a class="pl-more" href="{{ planner_href(earlier_time) }}">{{ t.earlier }}</a>{% endif %}
     {% for r in results %}
       <details class="pl-card{% if r.live %} live{% endif %}" id="pl-card-{{ r.key }}" data-key="{{ r.key }}">
@@ -72,7 +75,7 @@
                   {{ r.from_name }}{% if r.from_post.isdigit() %}&nbsp;<span class="pl-post mono">{{ r.from_post }}</span>{% endif %}
                 {%- endif -%}
               </span>
-              {% if r.arrive_by - r.arrive >= 120 %}
+              {% if r.arrive_by - r.arrive >= (60 if arriving else 120) %}
                 <span class="pl-detail-part" title="{{ t.running_late_title }}">{{ t.running_late }} <span class="mono">{{ r.arrive_by|clock }}</span></span>
               {% endif %}
             </span>
@@ -134,7 +137,7 @@
                   {# Each opening loads the current live times; so does the minute's refresh while open (planner.js).
                      The refresh keeps the loaded list until the new one arrives. #}
                   <details class="pl-stops-toggle"
-                    hx-get="{{ url_for('planner_trip', trip_key=item.trip_key, date=day, board=item.board_sequence, alight=item.alight_sequence) }}"
+                    hx-get="{{ url_for('planner_trip', trip_key=item.trip_key, date=trip_day, board=item.board_sequence, alight=item.alight_sequence) }}"
                     hx-trigger="toggle[this.open], refresh" hx-target="#pl-trip-{{ r.key }}-{{ loop.index }}" hx-swap="innerHTML">
                     <summary>{{ item.stop_count }} {{ item.stop_count|plural(t.stops) }} · {{ item.minutes }} min</summary>
                     <div id="pl-trip-{{ r.key }}-{{ loop.index }}" class="pl-trip" hx-morph-skip-children><span class="muted">{{ t.loading }}</span></div>
@@ -146,8 +149,9 @@
         </ol>
       </details>
     {% else %}
-      <p class="pl-empty">{{ t.no_route.format(origin=origin.name, destination=destination.name, time=time) }}</p>
+      <p class="pl-empty">{{ (t.no_route_by if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>
     {% endfor %}
+    {% if earlier_before %}<a class="pl-more" href="{{ url_for('planner_page', date=day, time=time, before=earlier_before, **dict(mode_args, **endpoint_args)) }}">{{ t.earlier }}</a>{% endif %}
     {% if later_time %}<a class="pl-more" href="{{ planner_href(later_time, later_date or day) }}">{{ t.later }}</a>{% endif %}
   </section>
 {% elif searched %}

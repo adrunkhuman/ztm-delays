@@ -3087,6 +3087,12 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   color: var(--blue);
 }
 
+.pl-missed {
+  margin: 0;
+  color: var(--fg2);
+  font-size: 0.9rem;
+}
+
 .pl-card {
   border: 1px solid var(--border);
   background: var(--panel);
@@ -3582,7 +3588,7 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 
   .pl-when {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 7rem) auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.4rem;
   }
 
@@ -3615,7 +3621,7 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   }
 
   /* One detail line: where to board (or where the live vehicle is); the late case stays in the opened card. */
-  .pl-detail-part + .pl-detail-part {
+  .pl-results:not(.arriving) .pl-detail-part + .pl-detail-part {
     display: none;
   }
 

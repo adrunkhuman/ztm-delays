@@ -23,7 +23,11 @@
       const planner = frames.planner.contentDocument;
       const controls = [...planner.querySelectorAll('.pl-when > *')].map(e => e.getBoundingClientRect());
       const row = planner.querySelector('.pl-when').getBoundingClientRect();
-      check(controls.every(r => Math.abs(r.top - controls[0].top) < 1), 'planner controls wrapped at ' + width);
+      // Phones: date and mode, then time and search. Wider: one row.
+      const perRow = width <= 600 ? 2 : 4;
+      check(controls.length === 4, 'planner controls missing at ' + width);
+      check(controls.every((r, i) => Math.abs(r.top - controls[i - i % perRow].top) < 1), 'planner controls wrapped at ' + width);
+      check(perRow === 4 || controls[2].top >= controls[0].bottom, 'planner control rows overlap at ' + width);
       check(controls.every(r => r.left >= row.left - 1 && r.right <= row.right + 1), 'planner controls overflow at ' + width);
       check(controls.every(r => r.height >= 39 && r.width >= 55), 'planner control too small at ' + width);
       check(planner.documentElement.scrollWidth <= width + 1, 'planner page overflows at ' + width);

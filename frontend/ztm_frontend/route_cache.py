@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
-from ztm_frontend.journey import Journey, Network, Point
+if TYPE_CHECKING:
+    from collections.abc import Callable, Hashable
+
+    from ztm_frontend.journey import Journey, Network
 
 COMPLETED_LIMIT = 128
 INFLIGHT_LIMIT = 16
 
-type Key = tuple[str | Point, str | Point, int, int, Callable[[list[Journey]], list[Journey]]]
+type Key = tuple[Hashable, ...]  # every argument of the search but the network
 
 
 @dataclass

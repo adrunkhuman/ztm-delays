@@ -984,3 +984,68 @@ def test_point_profiles_match_independent_searches_from_every_departure(
         )
         for result in planned:
             _assert_feasible(net, result)
+
+
+def _front_by(net: Network, until: int, by: int) -> list[tuple[int, int, int]]:
+    """The front of the searches from every second that hold the deadline, dropping the rest first."""
+    found = {(j.depart, j.arrive_late, j.vehicles) for t in range(until) for j in net.search("O", "D", t)}
+    found = {j for j in found if j[1] <= by}
+    return sorted(j for j in found if not any(o != j and o[0] >= j[0] and o[1] <= j[1] and o[2] <= j[2] for o in found))
+
+
+@pytest.mark.parametrize("window", [60, journey.PROFILE_WINDOW_S])
+@pytest.mark.parametrize("seed", [11, 512, 2026])
+def test_arrive_by_is_the_front_of_searches_holding_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, seed: int, window: int
+) -> None:
+    monkeypatch.setattr(journey, "PROFILE_WINDOW_S", window)  # short windows share one profile's labels
+    rng = random.Random(seed)  # noqa: S311 - reproducible test inputs
+    walks = (("O:1", "A:1", 30), ("O:2", "B:1", 40), ("B:1", "D:1", 20), ("A:1", "B:1", 50))
+    for _ in range(10):
+        trips = tuple(
+            Trip(
+                key,
+                tuple(
+                    Stop(
+                        post,
+                        100 + rng.randrange(600) + pos * 100,
+                        late=rng.randrange(60),
+                        cumulative=pos * rng.randrange(60, 100),
+                        can_alight=rng.random() < 0.8,
+                    )
+                    for pos, post in enumerate(rng.sample(["O:1", "O:2", "A:1", "B:1", "D:1"], 3))
+                ),
+            )
+            for key in range(12)
+        )
+        net = _network(*trips, walks=walks)
+        by = rng.randrange(300, 1000)
+        expected = _front_by(net, 1000, by)
+        planned = journey.plan_arrive_by(net, "O", "D", by, results=100)
+        assert [(j.depart, j.arrive_late, j.vehicles) for j in planned] == expected
+        for result in planned:
+            _assert_feasible(net, result)
+        # An earlier page and a floor only cut the same front.
+        cut = journey.plan_arrive_by(net, "O", "D", by, results=100, before=400, not_before=200)
+        assert [(j.depart, j.arrive_late, j.vehicles) for j in cut] == [j for j in expected if 200 <= j[0] < 400]
+
+
+def test_arrive_by_uses_the_late_case_and_filters_only_what_holds_the_deadline() -> None:
+    # Trip 2 usually arrives at 900 but in the late case at 1000; trip 1 always by 800.
+    net = _network(
+        Trip(1, (Stop("O:1", 100), Stop("D:1", 800)), mode="metro"),
+        Trip(2, (Stop("O:1", 200, late=100), Stop("D:1", 900)), mode="metro"),
+    )
+    seen: list[list[int]] = []
+
+    def useful(found: list[Journey]) -> list[Journey]:
+        seen.append([_keys(j)[0] for j in found])
+        return found[-1:]  # keeps only the latest departure: trip 2 would hide trip 1
+
+    assert [_keys(j) for j in journey.plan_arrive_by(net, "O", "D", 1000, 1, useful)] == [[2]]
+    seen.clear()
+    assert [_keys(j) for j in journey.plan_arrive_by(net, "O", "D", 999, 1, useful)] == [[1]]
+    assert all(2 not in keys for keys in seen)
+    assert journey.plan_arrive_by(net, "O", "D", 799, 1) == []
+    assert journey.plan_arrive_by(net, "missing", "D", 999, 1) == []
+    assert journey.plan_arrive_by(net, "D", "O", 999, 1) == []
