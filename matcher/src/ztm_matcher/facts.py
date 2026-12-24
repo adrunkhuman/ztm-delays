@@ -194,20 +194,32 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
             where execution_status = 'executed' and confidence = 'high'
               and duty_chain_source != 'line_brigade'
               and ownership_interval_start_time is not null and ownership_interval_end_time is not null
-        ), regular_stops as (
+        ), passenger_stops as (
             select accepted.gtfs_snapshot_id, accepted.processing_date, accepted.service_date, accepted.trip_id,
-                accepted.vehicle_number, semantics.stop_sequence,
+                accepted.vehicle_number, semantics.stop_sequence, semantics.stop_service_class,
                 warsaw_scheduled_time(semantics.service_date, semantics.arrival_time_seconds)
                     as scheduled_arrival_time,
-                row_number() over (
+                bool_or(semantics.stop_service_class = 'regular') over (
                     partition by accepted.gtfs_snapshot_id, accepted.processing_date, accepted.service_date,
                         accepted.trip_id, accepted.vehicle_number
-                    order by semantics.stop_sequence
-                )::bigint as required_stop_ordinal
+                ) as has_regular_stops
             from accepted inner join read_parquet('{_quoted(semantics)}') semantics
                 using (gtfs_snapshot_id, processing_date, service_date, duty_chain_id, trip_id)
             where semantics.are_passenger_boundaries_settled and semantics.is_passenger_stop
-              and semantics.stop_execution_class = 'passenger' and semantics.stop_service_class = 'regular'
+              and semantics.stop_execution_class = 'passenger'
+              and semantics.stop_service_class in ('regular', 'request')
+        ), evaluated_stops as (
+            select gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number, stop_sequence,
+                scheduled_arrival_time,
+                row_number() over (
+                    partition by gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number
+                    order by stop_sequence
+                )::bigint as required_stop_ordinal
+            from passenger_stops
+            -- Mixed trips evaluate only regular stops so skipped request stops do not penalize coverage;
+            -- all-request trips (e.g. night line N01) fall back to their request stops.
+            where (has_regular_stops and stop_service_class = 'regular')
+               or (not has_regular_stops and stop_service_class = 'request')
         ), optional_stops as (
             select accepted.gtfs_snapshot_id, accepted.processing_date, accepted.service_date, accepted.trip_id,
                 accepted.vehicle_number, semantics.stop_sequence
@@ -215,17 +227,17 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
                 using (gtfs_snapshot_id, processing_date, service_date, duty_chain_id, trip_id)
             where semantics.are_passenger_boundaries_settled and semantics.is_passenger_stop
               and semantics.stop_execution_class = 'passenger' and semantics.stop_service_class = 'request'
-        ), regular_arrivals_base as (
+        ), evaluated_arrivals_base as (
             select accepted.gtfs_snapshot_id, accepted.processing_date, accepted.service_date, accepted.trip_id,
-                accepted.vehicle_number, arrivals.stop_sequence, regular_stops.required_stop_ordinal,
+                accepted.vehicle_number, arrivals.stop_sequence, evaluated_stops.required_stop_ordinal,
                 arrivals.actual_arrival_time,
                 arrivals.arrival_delay_seconds
             from accepted inner join read_parquet('{_quoted(arrivals)}') arrivals
                 using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
-            inner join regular_stops
+            inner join evaluated_stops
                 using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number, stop_sequence)
             where arrivals.alignment_confidence = 'high'
-        ), regular_arrivals as (
+        ), evaluated_arrivals as (
             select *, lag(stop_sequence) over (
                 partition by gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number
                 order by actual_arrival_time, stop_sequence
@@ -234,8 +246,8 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
                 partition by gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number
                 order by required_stop_ordinal
             ) previous_required_stop_ordinal
-            from regular_arrivals_base
-        ), regular_metrics as (
+            from evaluated_arrivals_base
+        ), evaluated_metrics as (
             select gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number,
                 count(*)::bigint passenger_stops_detected, min(stop_sequence)::bigint first_detected_stop_sequence,
                 max(stop_sequence)::bigint last_detected_stop_sequence,
@@ -245,7 +257,7 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
                 arg_max(arrival_delay_seconds, stop_sequence)::bigint end_delay_seconds,
                 coalesce(max(required_stop_ordinal - previous_required_stop_ordinal), 0)::bigint max_stop_sequence_gap,
                 coalesce(bool_or(stop_sequence < previous_by_time), false) has_non_monotonic_stop_progression
-            from regular_arrivals group by all
+            from evaluated_arrivals group by all
         ), ping_segments_raw as (
             select accepted.gtfs_snapshot_id, accepted.processing_date, accepted.service_date, accepted.trip_id,
                 accepted.vehicle_number, gps.gps_time,
@@ -293,13 +305,13 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
                 coalesce(sum(impossible_speed_event_start), 0)::bigint impossible_speed_event_count,
                 countif(is_impossible_speed)::bigint impossible_speed_segment_count
             from ping_segment_events where ping_gap_seconds is not null group by all
-        ), regular_stop_metrics as (
+        ), evaluated_stop_metrics as (
             select gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number,
                 count(*)::bigint passenger_stops_expected, min(stop_sequence)::bigint first_required_stop_sequence,
                 max(stop_sequence)::bigint last_required_stop_sequence,
                 arg_min(scheduled_arrival_time, stop_sequence) scheduled_start_time,
                 arg_max(scheduled_arrival_time, stop_sequence) scheduled_end_time
-            from regular_stops group by all
+            from evaluated_stops group by all
         ), optional_metrics as (
             select gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number,
                 count(*)::bigint optional_passenger_stops_expected
@@ -318,24 +330,25 @@ def _trip_input_query(executions: Path, semantics: Path, arrivals: Path, gps: Pa
             accepted.processing_date as gps_date,
             accepted.service_date, accepted.trip_id, accepted.vehicle_number, accepted.line, accepted.brigade,
             accepted.mode, accepted.is_zone1_public_ranking_trip, accepted.are_passenger_boundaries_settled,
-            regular_stop_metrics.scheduled_start_time, regular_stop_metrics.scheduled_end_time,
-            regular_metrics.actual_start_time, regular_metrics.actual_end_time, regular_metrics.start_delay_seconds,
-            regular_metrics.end_delay_seconds,
-            coalesce(regular_stop_metrics.passenger_stops_expected, 0)::bigint passenger_stops_expected,
-            coalesce(regular_metrics.passenger_stops_detected, 0)::bigint passenger_stops_detected,
+            evaluated_stop_metrics.scheduled_start_time, evaluated_stop_metrics.scheduled_end_time,
+            evaluated_metrics.actual_start_time, evaluated_metrics.actual_end_time,
+            evaluated_metrics.start_delay_seconds, evaluated_metrics.end_delay_seconds,
+            coalesce(evaluated_stop_metrics.passenger_stops_expected, 0)::bigint passenger_stops_expected,
+            coalesce(evaluated_metrics.passenger_stops_detected, 0)::bigint passenger_stops_detected,
             coalesce(optional_metrics.optional_passenger_stops_expected, 0)::bigint optional_passenger_stops_expected,
             coalesce(optional_arrivals.optional_passenger_stops_detected, 0)::bigint optional_passenger_stops_detected,
-            regular_stop_metrics.first_required_stop_sequence, regular_stop_metrics.last_required_stop_sequence,
-            regular_metrics.first_detected_stop_sequence, regular_metrics.last_detected_stop_sequence,
-            coalesce(regular_metrics.max_stop_sequence_gap, 0)::bigint max_stop_sequence_gap,
+            evaluated_stop_metrics.first_required_stop_sequence, evaluated_stop_metrics.last_required_stop_sequence,
+            evaluated_metrics.first_detected_stop_sequence, evaluated_metrics.last_detected_stop_sequence,
+            coalesce(evaluated_metrics.max_stop_sequence_gap, 0)::bigint max_stop_sequence_gap,
             coalesce(ping_metrics.max_ping_gap_seconds, 0)::bigint max_ping_gap_seconds,
             coalesce(ping_metrics.max_speed_mps, 0.0)::double max_speed_mps,
             coalesce(ping_metrics.impossible_speed_event_count, 0)::bigint impossible_speed_event_count,
             coalesce(ping_metrics.impossible_speed_segment_count, 0)::bigint impossible_speed_segment_count,
-            coalesce(regular_metrics.has_non_monotonic_stop_progression, false) has_non_monotonic_stop_progression
+            coalesce(evaluated_metrics.has_non_monotonic_stop_progression, false) has_non_monotonic_stop_progression
         from accepted
-        left join regular_stop_metrics using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
-        left join regular_metrics using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
+        left join evaluated_stop_metrics
+            using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
+        left join evaluated_metrics using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
         left join optional_metrics using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
         left join optional_arrivals using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)
         left join ping_metrics using (gtfs_snapshot_id, processing_date, service_date, trip_id, vehicle_number)

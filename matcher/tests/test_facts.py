@@ -108,7 +108,7 @@ def _metrics(**changes: object) -> dict[str, Any]:
             {"non_monotonic_stop_progression", "likely_wrong_trip_assignment"},
         ),
         (
-            "request_only",
+            "no_expected_stops",
             {
                 "passenger_stops_expected": 0,
                 "passenger_stops_detected": 0,
@@ -266,6 +266,8 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
 
     # regular_trip: 2/3 regular stops detected (first & last observed) -> service_observation_class = "regular".
     # failed_trip: 1/4 regular stops detected (< 0.30) -> service_observation_class = "matching_failure".
+    # request_only_trip: all passenger stops are request stops (like night line N01) -> evaluated on request stops.
+    # request_only_partial: misses an interior request stop -> complete at 4/5, undetected stop stays skipped_optional.
     semantics = [
         semantic("regular_trip", 1, "regular", 4),
         semantic("regular_trip", 2, "regular", 4),
@@ -276,12 +278,27 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
         semantic("failed_trip", 3, "regular", 5),
         semantic("failed_trip", 4, "request", 5),
         semantic("failed_trip", 5, "regular", 5),
+        semantic("request_only_trip", 1, "request", 3),
+        semantic("request_only_trip", 2, "request", 3),
+        semantic("request_only_trip", 3, "request", 3),
+        semantic("request_only_partial", 1, "request", 5),
+        semantic("request_only_partial", 2, "request", 5),
+        semantic("request_only_partial", 3, "request", 5),
+        semantic("request_only_partial", 4, "request", 5),
+        semantic("request_only_partial", 5, "request", 5),
     ]
     arrivals = [
         arrival("regular_trip", "v1", 1, "regular", "high"),
         arrival("regular_trip", "v1", 4, "regular", "high"),
         arrival("failed_trip", "v2", 1, "regular", "high"),
         arrival("failed_trip", "v2", 2, "regular", "medium"),
+        arrival("request_only_trip", "v3", 1, "request", "high") | {"arrival_delay_seconds": 15},
+        arrival("request_only_trip", "v3", 2, "request", "high") | {"arrival_delay_seconds": 25},
+        arrival("request_only_trip", "v3", 3, "request", "high") | {"arrival_delay_seconds": 40},
+        arrival("request_only_partial", "v4", 1, "request", "high"),
+        arrival("request_only_partial", "v4", 2, "request", "high"),
+        arrival("request_only_partial", "v4", 4, "request", "high"),
+        arrival("request_only_partial", "v4", 5, "request", "high"),
     ]
     gps = [
         {
@@ -295,7 +312,7 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
             "ingested_at": t0,
             "gps_date": day,
         }
-        for vehicle in ("v1", "v2")
+        for vehicle in ("v1", "v2", "v3", "v4")
     ]
 
     exec_path = tmp_path / "executions.parquet"
@@ -305,7 +322,12 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
     uni_path = tmp_path / "universe.parquet"
     pq.write_table(
         pa.Table.from_pylist(
-            [execution("regular_trip", "v1"), execution("failed_trip", "v2")],
+            [
+                execution("regular_trip", "v1"),
+                execution("failed_trip", "v2"),
+                execution("request_only_trip", "v3"),
+                execution("request_only_partial", "v4"),
+            ],
             schema=DUTY_EXECUTION_SCHEMA,
         ),
         exec_path,
@@ -314,7 +336,15 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
     pq.write_table(pa.Table.from_pylist(arrivals, schema=PASSENGER_STOP_ARRIVAL_SCHEMA), arr_path)
     pq.write_table(pa.Table.from_pylist(gps, schema=NORMALIZED_GPS_SCHEMA), gps_path)
     pq.write_table(
-        pa.Table.from_pylist([universe("regular_trip"), universe("failed_trip")], schema=TRIP_UNIVERSE_SCHEMA),
+        pa.Table.from_pylist(
+            [
+                universe("regular_trip"),
+                universe("failed_trip"),
+                universe("request_only_trip"),
+                universe("request_only_partial"),
+            ],
+            schema=TRIP_UNIVERSE_SCHEMA,
+        ),
         uni_path,
     )
 
@@ -331,6 +361,25 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
     trips = {row["trip_id"]: row for row in pq.read_table(tmp_path / "reconstruction_trip_facts.parquet").to_pylist()}
     assert trips["regular_trip"]["service_observation_class"] == "regular"
     assert trips["failed_trip"]["service_observation_class"] == "matching_failure"
+    n01 = trips["request_only_trip"]
+    assert n01["trip_quality"] == "complete"
+    assert n01["service_observation_class"] == "regular"
+    assert n01["quality_flags"] == []
+    assert n01["passenger_stops_expected"] == 3
+    assert n01["passenger_stops_detected"] == 3
+    assert n01["optional_passenger_stops_expected"] == 3
+    assert n01["optional_passenger_stops_detected"] == 3
+    assert n01["detected_stop_ratio"] == 1.0
+    assert (n01["start_delay_seconds"], n01["end_delay_seconds"]) == (15, 40)
+    assert n01["scheduled_start_time"] is not None and n01["scheduled_end_time"] is not None
+    assert n01["actual_start_time"] is not None and n01["actual_end_time"] is not None
+    assert (n01["first_detected_stop_sequence"], n01["last_detected_stop_sequence"]) == (1, 3)
+
+    n01_partial = trips["request_only_partial"]
+    assert n01_partial["trip_quality"] == "complete"
+    assert n01_partial["passenger_stops_expected"] == 5
+    assert n01_partial["passenger_stops_detected"] == 4
+    assert n01_partial["detected_stop_ratio"] == 0.8
 
     events = {
         (row["trip_id"], row["stop_sequence"]): (row["observation_status"], row["uncertainty_evidence"])
@@ -346,6 +395,14 @@ def test_expected_event_states_are_explicit(tmp_path: Path) -> None:
         ("failed_trip", 3): ("uncertain", ["unreliable_trip_assignment"]),
         ("failed_trip", 4): ("uncertain", ["unreliable_trip_assignment"]),
         ("failed_trip", 5): ("uncertain", ["unreliable_trip_assignment"]),
+        ("request_only_trip", 1): ("observed", []),
+        ("request_only_trip", 2): ("observed", []),
+        ("request_only_trip", 3): ("observed", []),
+        ("request_only_partial", 1): ("observed", []),
+        ("request_only_partial", 2): ("observed", []),
+        ("request_only_partial", 3): ("skipped_optional", []),
+        ("request_only_partial", 4): ("observed", []),
+        ("request_only_partial", 5): ("observed", []),
     }
 
 
