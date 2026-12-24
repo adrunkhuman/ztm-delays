@@ -24,6 +24,7 @@ class WindowScope:
     window_key: str | None = None
     selected_date: str | None = None
     mode: str | None = None
+    is_latest_date: bool = False
 
     @property
     def resolved_window_key(self) -> str | None:
@@ -45,6 +46,8 @@ def make_scope(
     selected_date: str | None,
     window_type: str = "day",
     mode: str | None = None,
+    *,
+    is_latest_date: bool = False,
 ) -> WindowScope:
     """Construct a ``WindowScope`` with its derived ``window_key``."""
     return WindowScope(
@@ -53,6 +56,7 @@ def make_scope(
         window_key=window_key(selected_date, window_type),
         selected_date=selected_date,
         mode=mode,
+        is_latest_date=is_latest_date,
     )
 
 
@@ -66,7 +70,8 @@ def resolve_scope(
     options = date_options(db_path)
     resolved_date = selected_date(options, selected_date_arg)
     resolved_window = available_window(db_path, selected_window_arg)
-    return options, make_scope(db_path, resolved_date, resolved_window, mode=mode)
+    is_latest_date = bool(options and resolved_date == options[0])
+    return options, make_scope(db_path, resolved_date, resolved_window, mode=mode, is_latest_date=is_latest_date)
 
 
 def date_options(db_path: Path) -> list[str]:

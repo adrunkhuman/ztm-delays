@@ -41,7 +41,8 @@ def test_get_lines_reads_month_summary_and_hour_aggregates(tmp_path: Path) -> No
     assert result["selected_window"] == "month"
     assert result["summary"]["window_key"] == "2026-06"
     assert result["summary"]["median_delay_seconds"] == expected_month_delay
-    assert result["line_widgets"]["hours"][4]["delay"] == expected_month_delay
+    assert result["line_widgets"]["hours"][5]["hour"] == 8  # noqa: PLR2004
+    assert result["line_widgets"]["hours"][5]["delay"] == expected_month_delay
     assert result["courses"][0]["trip_count"] == expected_month_trip_count
     assert result["courses"][0]["stops"][0]["median_delay_seconds"] == expected_month_delay
 
@@ -557,12 +558,12 @@ def _hour_window_summary_sql() -> str:
     return """
         create table mart_hour_window_summary as
         select 'line' as entity_type, '1' as entity_id, 'bus' as mode, 'day' as window_type, '2026-06-30' as window_key,
-            date '2026-06-30' as source_end_date, 8 as local_hour, 4 as service_hour_index,
+            date '2026-06-30' as source_end_date, 8 as local_hour, 5 as service_hour_index,
             30.0 as median_delay_seconds, true as has_min_sample
         union all
-        select 'line', '1', 'bus', 'month', '2026-06', date '2026-06-30', 8, 4, 90.0, true
+        select 'line', '1', 'bus', 'month', '2026-06', date '2026-06-30', 8, 5, 90.0, true
         union all
-        select 'line', '1', 'bus', 'month', '2026-06', date '2026-06-29', 8, 4, 999.0, true
+        select 'line', '1', 'bus', 'month', '2026-06', date '2026-06-29', 8, 5, 999.0, true
     """
 
 
@@ -661,3 +662,42 @@ def test_compact_period_labels(tmp_path: Path, window: str, label: str) -> None:
     assert context["label"] == label
     if window != "day":
         assert charts.comparison_label(window) == "median by day"
+
+
+def test_hour_bars_mark_pending_overnight_only_on_latest_day(tmp_path: Path) -> None:
+    db_path = tmp_path / "ztm.duckdb"
+    with duckdb.connect(str(db_path)) as connection:
+        connection.execute(
+            """
+            create table dim_serving_date as
+            select * from (values ('2026-12-23', date '2026-12-23'), ('2026-12-22', date '2026-12-22'))
+                as rows(service_date_key, service_date);
+            create table dim_serving_window_date (window_type varchar);
+            create table dim_schedule_version (schedule_version_id varchar);
+            create table mart_entity_window_daily_summary (entity_id varchar);
+            create table mart_hour_window_summary as
+            select * from (
+                values
+                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 3, 23, 17.0, true),
+                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 23, 19, 18.0, true),
+                    ('mode', 'bus', 'bus', 'day', '2026-12-22', date '2026-12-22', 3, 23, 44.0, true),
+                    ('mode', 'bus', 'bus', 'month', '2026-12', date '2026-12-23', 3, 23, 30.0, true)
+            ) as rows(
+                entity_type, entity_id, mode, window_type, window_key, source_end_date,
+                local_hour, service_hour_index, median_delay_seconds, has_min_sample
+            )
+            """
+        )
+
+    _, latest_day = windows.resolve_scope(db_path, None, "day", mode="bus")
+    _, prior_day = windows.resolve_scope(db_path, "2026-12-22", "day", mode="bus")
+    _, latest_month = windows.resolve_scope(db_path, "2026-12-23", "month", mode="bus")
+
+    latest_bars = widgets.hour_bars(latest_day, "mode", "bus")
+    prior_bars = widgets.hour_bars(prior_day, "mode", "bus")
+    month_bars = widgets.hour_bars(latest_month, "mode", "bus")
+
+    assert latest_bars[0]["hour"] == 3 and latest_bars[0]["delay"] == 17  # noqa: PLR2004, PT018
+    assert [bar["hour"] for bar in latest_bars if bar["pending"]] == [0, 1, 2]
+    assert not any(bar["pending"] for bar in prior_bars)
+    assert not any(bar["pending"] for bar in month_bars)

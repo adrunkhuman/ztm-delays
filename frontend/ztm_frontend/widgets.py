@@ -146,7 +146,7 @@ def hour_bars(scope: WindowScope, entity_type: str, entity_id: str | None) -> li
         """,
         [*scope.window_params, entity_type, entity_id, scope.mode, scope.mode],
     )
-    return hour_bars_from_rows(rows)
+    return hour_bars_from_rows(rows, pending_overnight=scope.window_type == "day" and scope.is_latest_date)
 
 
 def week_bars(

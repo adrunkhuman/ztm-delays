@@ -302,3 +302,35 @@ def test_daily_values_table_replaces_per_point_keyboard_stops() -> None:
     assert "<td>2026-07-30</td><td>-1s</td>" in table
     assert "<td>2026-07-29</td><td>0s</td>" in table
     assert "<td>2026-07-28</td><td>+1s</td>" in table
+
+
+def test_hour_bars_order_from_03_to_02_and_mark_pending_overnight() -> None:
+    rows = [
+        {"local_hour": 3, "median_delay_seconds": 17.0, "has_min_sample": True},
+        {"local_hour": 23, "median_delay_seconds": 18.0, "has_min_sample": True},
+    ]
+    latest_bars = charts.hour_bars_from_rows(rows, pending_overnight=True)
+    settled_bars = charts.hour_bars_from_rows(rows, pending_overnight=False)
+
+    assert [bar["hour"] for bar in latest_bars] == [*range(3, 24), 0, 1, 2]
+    assert latest_bars[0]["delay"] == 17  # noqa: PLR2004
+    assert latest_bars[20]["delay"] == 18  # noqa: PLR2004
+    assert [bar["hour"] for bar in latest_bars if bar["pending"]] == [0, 1, 2]
+    assert not any(bar["pending"] for bar in settled_bars)
+
+    app = create_app()
+    with app.test_request_context():
+        widgets: Any = app.jinja_env.get_template("_widgets.html").module
+        latest_html = str(widgets.hour_bars(latest_bars))
+        settled_html = str(widgets.hour_bars(settled_bars))
+
+    assert (
+        "<span>03</span><span>07</span><span>11</span><span>15</span><span>19</span><span>23</span><span>02</span>"
+        in latest_html
+    )
+    assert 'title="03 · +17s"' in latest_html
+    assert 'title="04 · n/a"' in latest_html
+    assert 'title="00 · overnight settles next run"' in latest_html
+    assert 'title="02 · overnight settles next run"' in latest_html
+    assert 'title="00 · n/a"' in settled_html
+    assert "overnight settles next run" not in settled_html
