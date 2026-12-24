@@ -30,7 +30,10 @@ TEXT: dict[str, dict[str, object]] = {
         "near": "Near {name}",
         "map_error": "Map unavailable. Try again or type an address.",
         "date": "Date",
-        "time": "Leaving after",
+        "time": "Time",
+        "mode": "Leave after or arrive by",
+        "mode_depart": "Leave",
+        "mode_arrive": "Arrive by",
         "today": "Today",
         "tomorrow": "Tomorrow",
         "weekdays": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
@@ -39,6 +42,10 @@ TEXT: dict[str, dict[str, object]] = {
         "results": "Connections",
         "earlier": "Earlier routes",
         "later": "Later routes",
+        "crossing_depart": "Leaving after {time}",
+        "crossing_arrive": "May arrive after {time}",
+        "best_depart": "First to arrive",
+        "best_arrive": "Last to leave and still arrive in time",
         "leave_at": "Leave at",
         "be_at_stop": "At the stop",
         "from_stop": "from",
@@ -55,6 +62,8 @@ TEXT: dict[str, dict[str, object]] = {
         "stops": ("stop", "stops"),
         "loading": "Loading stops…",
         "no_route": "No connection from {origin} to {destination} after {time} this day.",
+        "no_route_by": "No connection from {origin} to {destination} arriving by {time}.",
+        "missed": "You can't safely make it by {time}. These arrive soonest:",
         "choose": "Choose both places: a stop, a street address or a map point.",
         "timetable": "timetable",
         "differs": "differs from timetable",
@@ -89,7 +98,10 @@ TEXT: dict[str, dict[str, object]] = {
         "near": "W pobliżu {name}",
         "map_error": "Mapa niedostępna. Spróbuj ponownie lub wpisz adres.",
         "date": "Dzień",
-        "time": "Odjazd po",
+        "time": "Godzina",
+        "mode": "Odjazd po lub przyjazd do",
+        "mode_depart": "Odjazd",
+        "mode_arrive": "Przyjazd",
         "today": "Dziś",
         "tomorrow": "Jutro",
         "weekdays": ("pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."),
@@ -98,6 +110,10 @@ TEXT: dict[str, dict[str, object]] = {
         "results": "Połączenia",
         "earlier": "Wcześniejsze połączenia",
         "later": "Późniejsze połączenia",
+        "crossing_depart": "Odjazd po {time}",
+        "crossing_arrive": "Możliwy przyjazd po {time}",
+        "best_depart": "Najwcześniej na miejscu",
+        "best_arrive": "Ostatnie, które zdąży na czas",
         "leave_at": "Wyjdź o",
         "be_at_stop": "Na przystanku",
         "from_stop": "z przystanku",
@@ -114,6 +130,8 @@ TEXT: dict[str, dict[str, object]] = {
         "stops": ("przystanek", "przystanki", "przystanków"),
         "loading": "Wczytywanie przystanków…",
         "no_route": "Brak połączenia {origin} → {destination} po {time} tego dnia.",
+        "no_route_by": "Brak połączenia {origin} → {destination} z przyjazdem do {time}.",
+        "missed": "Nie ma pewnego połączenia z przyjazdem do {time}. Najwcześniej dojeżdżają:",
         "choose": "Wybierz oba miejsca: przystanek, adres lub punkt na mapie.",
         "timetable": "rozkład",
         "differs": "inny niż w rozkładzie",
@@ -160,10 +178,10 @@ def point_label(name: str, lang: str) -> str:
 
 
 def day_label(day: date, today: date, lang: str) -> str:
-    """Date option text, day before month: 'Today, Sun 4 Oct' or 'Dziś, niedz. 4.10'."""
+    """Date option text, short enough for a phone: 'Today', 'Sun 4 Oct' or 'niedz. 4.10'."""
     text = TEXT[lang]
     weekday = text["weekdays"][day.weekday()]  # type: ignore[index]
     months = text["months"]
     label = f"{weekday} {day.day} {months[day.month - 1]}" if months else f"{weekday} {day.day}.{day.month:02d}"  # type: ignore[index]
     relative = {0: text["today"], 1: text["tomorrow"]}.get((day - today).days)
-    return f"{relative}, {label}" if relative else label
+    return str(relative) if relative else label

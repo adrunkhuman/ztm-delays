@@ -215,7 +215,7 @@ def test_cards_show_where_the_vehicle_is(published: tuple[Path, Network], tmp_pa
     _calibrate(path)
     publish_feed(tmp_path / "vehicles.json.gz", _at(8, 9, 30), _ping(900, _at(8, 9, 6)))
 
-    cards, _ = planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 9, 40))
+    cards = planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 9, 40)).cards
     ride = next(item for item in cards[0]["timeline"] if item["kind"] == "ride")
     assert cards[0]["live"] is True
     assert (ride["live"]["status"], ride["live"]["late"]) == ("running", 6)  # 5 min 30 s behind the timetable
@@ -235,7 +235,7 @@ def test_cards_show_where_the_vehicle_is(published: tuple[Path, Network], tmp_pa
     )
     assert planner.clock(stops[-1]["expected"]) == "08:14"
     # Without now, nothing is live, but the card still maps the connection.
-    static = planner.search(path, "101", "102", DAY, _sod(8, 0))[0][0]
+    static = planner.search(path, "101", "102", DAY, _sod(8, 0)).cards[0]
     assert static["live"] is False
     assert static["map"] == {"legs": shown["legs"], "approach": None}
 
@@ -245,7 +245,7 @@ def test_no_approach_once_the_vehicle_is_at_the_stop(published: tuple[Path, Netw
     _calibrate(path)
     publish_feed(tmp_path / "vehicles.json.gz", _at(8, 9, 30), _ping(980, _at(8, 9, 20)))
 
-    cards, _ = planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 9, 40))
+    cards = planner.search(path, "101", "102", DAY, _sod(8, 0), _at(8, 9, 40)).cards
     ride = next(item for item in cards[0]["timeline"] if item["kind"] == "ride")
     assert ride["live"]["status"] == "running"
     assert ride["live"]["approach"] is None
@@ -259,7 +259,7 @@ def test_walks_join_searched_points_to_posts(published: tuple[Path, Network]) ->
         connection.execute("update planner_metadata set build_id = 'b2'")
     origin = journey.Point(LAT + 0.001, 21.01, "Somewhere")  # 110 m north of every post
 
-    cards, _ = planner.search(path, origin, "102", DAY, _sod(8, 0))
+    cards = planner.search(path, origin, "102", DAY, _sod(8, 0)).cards
     walk, ride = cards[0]["map"]["legs"]
     assert walk == {"kind": "walk", "path": [[origin.lon, origin.lat], [21.01, 52.23]]}  # the fixture's post
     assert ride["kind"] == "ride"
@@ -298,7 +298,7 @@ def test_planner_page_marks_live_rides_and_refreshes_only_then(
     url = "/planner?date=1900-01-01&time=08:00&from=102&to=102&q_from=101&q_to=102&lang=en&ignored=draft"
 
     page = client.get(url).get_data(as_text=True)
-    assert 'class="pl-card live"' in page
+    assert 'class="pl-card live best"' in page
     assert ">6 min late</span>" in page
     assert 'class="pl-journey-map"' in page
     assert 'hx-trigger="every 60s [plannerShouldRefresh()]"' in page

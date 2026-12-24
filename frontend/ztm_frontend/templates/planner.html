@@ -25,7 +25,7 @@
       {% for field, chosen in [('from', origin), ('to', destination)] %}
         <div class="pl-field">
           <span class="pl-dot {{ field }}" aria-hidden="true"></span>
-          <input class="pl-input" name="q_{{ field }}" value="{{ chosen.name if chosen else args.get('q_' + field, '') }}" placeholder="{{ t[field + '_placeholder'] }}" aria-label="{{ t[field + '_label'] }}"
+          <input class="pl-input" name="q_{{ field }}" value="{{ chosen.name if chosen else args.get('q_' + field, '') }}" placeholder="{{ t[field + '_placeholder'] }}" aria-label="{{ t[field + '_label'] }}"{% if chosen and chosen.at %} data-at-lat="{{ chosen.at.lat }}" data-at-lon="{{ chosen.at.lon }}"{% endif %}
             hx-get="{{ url_for('planner_suggest', field=field) }}" hx-trigger="input delay:450ms"
             hx-target="#pl-suggest-{{ field }}" hx-sync="this:replace" data-lookup-error="{{ t.address_error }}">
           {% if field == 'from' %}
@@ -46,8 +46,12 @@
         <select name="date" aria-label="{{ t.date }}">
           {% for d in dates %}<option value="{{ d }}" {% if d == day %}selected{% endif %}>{{ d|day_label(today, lang) }}</option>{% endfor %}
         </select>
+        <select name="mode" aria-label="{{ t.mode }}">
+          <option value="depart">{{ t.mode_depart }}</option>
+          <option value="arrive" {% if arriving %}selected{% endif %}>{{ t.mode_arrive }}</option>
+        </select>
         <input type="time" name="time" value="{{ time }}" aria-label="{{ t.time }}">
-        <button class="pl-go" type="submit">{{ t.go }} <span aria-hidden="true">→</span></button>
+        <button class="pl-go" type="submit" aria-label="{{ t.go }}"><b>{{ t.go }}</b> <span aria-hidden="true">→</span></button>
       </div>
     </form>
 

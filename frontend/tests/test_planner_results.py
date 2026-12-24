@@ -50,19 +50,19 @@ def test_fragment_retains_pagination_and_lazy_stop_links(tmp_path: Path, monkeyp
     client = _client(tmp_path, monkeypatch)
     fragment = client.get("/planner/results?date=2026-09-23&time=07:00&from=1001&to=2002").get_data(as_text=True)
     _assert_lazy_stops(client, fragment, [(1, "Łomianki", "Metro Marymont"), (-5, "Łomianki", "Metro Marymont")])
-    links = re.findall(r'<a class="pl-more" href="([^"]+)"', fragment)
-    assert len(links) == 2  # noqa: PLR2004 - earlier and later
-    for url, time in zip(links, ["06:30", "08:31"], strict=True):
-        parsed = urlsplit(unescape(url))
-        assert parsed.path == "/planner"  # pagination navigates to the full page
-        assert parse_qs(parsed.query) == {
-            "date": ["2026-09-23"],
-            "time": [time],
-            "from": ["1001"],
-            "to": ["2002"],
-            "q_from": ["Łomianki"],
-            "q_to": ["Metro Marymont"],
-        }
+    link = re.search(r'<a class="pl-more" id="pl-earlier" href="([^"]+)"', fragment)
+    assert link is not None
+    parsed = urlsplit(unescape(link[1]))
+    assert parsed.path == "/planner"  # without scripts, the full page with the longer list
+    assert parse_qs(parsed.query) == {
+        "date": ["2026-09-23"],
+        "time": ["07:00"],
+        "earlier": ["1"],
+        "from": ["1001"],
+        "to": ["2002"],
+        "q_from": ["Łomianki"],
+        "q_to": ["Metro Marymont"],
+    }
 
 
 @pytest.mark.parametrize("path", ["/planner", "/planner/results"])

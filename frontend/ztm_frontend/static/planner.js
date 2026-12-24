@@ -47,12 +47,21 @@
     }
   }
 
-  function choose(form, field, name, stopId, point, focus = true) {
+  // Where a chosen stop is, for the picker only: a stop is searched by its id, not by coordinates.
+  function stopLocation(input, at) {
+    for (const [key, value] of [["atLat", at?.lat], ["atLon", at?.lon]]) {
+      if (value) input.dataset[key] = value;
+      else delete input.dataset[key];
+    }
+  }
+
+  function choose(form, field, name, stopId, point, focus = true, at = null) {
     form.elements.namedItem(field).value = stopId || "";
     coordinates(form, field, point);
     const input = form.elements.namedItem(`q_${field}`);
     cancelSuggestions(input);
     input.value = name;
+    stopLocation(input, at);
     form.querySelector(`#pl-suggest-${field}`).replaceChildren();
     if (focus) input.focus();
   }
@@ -68,7 +77,8 @@
     if (suggestion) {
       const field = suggestion.dataset.field;
       const point = suggestion.dataset.lat ? { lat: Number(suggestion.dataset.lat), lon: Number(suggestion.dataset.lon) } : null;
-      choose(form, field, suggestion.querySelector(".pl-suggestion-name").textContent, suggestion.dataset.stopId, point);
+      choose(form, field, suggestion.querySelector(".pl-suggestion-name").textContent, suggestion.dataset.stopId, point, true,
+        { lat: suggestion.dataset.atLat, lon: suggestion.dataset.atLon });
     } else if (event.target.closest(".pl-swap")) {
       for (const input of form.querySelectorAll(".pl-input")) cancelSuggestions(input);
       for (const [from, to] of [["from", "to"], ["q_from", "q_to"], ["from_lat", "to_lat"], ["from_lon", "to_lon"]]) {
@@ -78,6 +88,10 @@
         [origin.value, destination.value] = [destination.value, origin.value];
         [origin.disabled, destination.disabled] = [destination.disabled, origin.disabled];
       }
+      const [origin, destination] = ["q_from", "q_to"].map((name) => form.elements.namedItem(name));
+      const { atLat: lat, atLon: lon } = origin.dataset;
+      stopLocation(origin, { lat: destination.dataset.atLat, lon: destination.dataset.atLon });
+      stopLocation(destination, { lat, lon });
       for (const suggestions of form.querySelectorAll(".pl-suggestions")) suggestions.replaceChildren();
     } else if (event.target.closest(".pl-locate")) {
       locate(form, event.target.closest(".pl-locate"));
@@ -94,6 +108,7 @@
       const field = event.target.name.slice(2);
       form.elements.namedItem(field).value = "";
       coordinates(form, field, null);
+      stopLocation(event.target, null);
       closePicker();
       cancelSuggestions(event.target);
       form.querySelector(`#pl-suggest-${field}`).replaceChildren();
@@ -270,10 +285,12 @@
     for (const field of ["from", "to"]) {
       const lat = form.elements.namedItem(`${field}_lat`);
       const lon = form.elements.namedItem(`${field}_lon`);
-      if (lat && lon && !lat.disabled && !lon.disabled) {
-        const point = { lat: Number(lat.value), lon: Number(lon.value) };
-        if (validPoint(point)) state.points[field] = { point, name: form.elements.namedItem(`q_${field}`).value, marker: null };
-      }
+      const input = form.elements.namedItem(`q_${field}`);
+      let point = null;
+      if (lat && lon && !lat.disabled && !lon.disabled) point = { lat: Number(lat.value), lon: Number(lon.value) };
+      // A stop shows where it is, and stays a stop until its marker or the map moves it.
+      else if (input.dataset.atLat) point = { lat: Number(input.dataset.atLat), lon: Number(input.dataset.atLon) };
+      if (point && validPoint(point)) state.points[field] = { point, name: input.value, marker: null };
     }
     selectPickerField(state, field);
     try {
@@ -302,17 +319,58 @@
   }
 
   // The results' polling filter: poll while the page is visible and a live card is in view.
-  window.plannerShouldRefresh = () =>
-    document.visibilityState === "visible" &&
-    [...document.querySelectorAll(".pl-card.live")].some((card) => {
+  window.plannerShouldRefresh = () => {
+    const list = document.querySelector("#pl-list")?.getBoundingClientRect();
+    if (!list || document.visibilityState !== "visible") return false;
+    const top = Math.max(0, list.top), bottom = Math.min(window.innerHeight, list.bottom);
+    return [...document.querySelectorAll(".pl-card.live")].some((card) => {
       const box = card.getBoundingClientRect();
-      return box.bottom > 0 && box.top < window.innerHeight;
+      return box.bottom > top && box.top < bottom;
     });
+  };
 
   document.addEventListener("htmx:before:swap", (event) => {
     const ctx = event.detail.ctx;
     if (ctx.sourceElement.matches(".pl-input") && !currentSuggestion(ctx)) event.preventDefault();
+    if (ctx.sourceElement.matches(".pl-more") && ctx.sourceElement.closest("#pl-results")) growing = rowTops();
   });
+
+  // "Earlier" and "later" add cards around those in view: the list scrolls to the new ones with some of the old still
+  // in sight, each kept row slides from where it was and the new ones fade in. The browser must not scroll too.
+  const GROW_MS = 320;
+  let growing = null;
+  const rows = () => [...document.querySelectorAll("#pl-list > *")];
+  const stillness = window.matchMedia("(prefers-reduced-motion: reduce)");
+  function rowTops() {
+    document.querySelector("#pl-list").style.overflowAnchor = "none";
+    return new Map(rows().map((row) => [row, row.getBoundingClientRect().top]));
+  }
+  function slideRows(before) {
+    const list = document.querySelector("#pl-list"), kept = rows().filter((row) => before.has(row));
+    if (kept.length) {
+      const top = list.getBoundingClientRect().top - list.scrollTop;
+      list.scrollTop = before.has(rows()[0]) ? kept.at(-1).getBoundingClientRect().bottom - top - list.clientHeight * 0.4
+        : kept[0].getBoundingClientRect().top - top - list.clientHeight * 0.6;
+    }
+    for (const row of stillness.matches ? [] : rows()) {
+      const from = before.get(row);
+      const shift = from === undefined ? 0 : from - row.getBoundingClientRect().top;
+      const frames = from === undefined ? [{ opacity: 0, transform: "translateY(-0.6rem)" }, { opacity: 1, transform: "none" }]
+        : shift ? [{ transform: `translateY(${shift}px)` }, { transform: "none" }] : null;
+      if (frames) row.animate(frames, { duration: GROW_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" });
+    }
+    list.style.overflowAnchor = "";
+  }
+
+  // A new list starts with its best card in the middle.
+  let centred = null;
+  function centreBest() {
+    const list = document.querySelector("#pl-list"), best = list?.querySelector(".pl-card.best");
+    if (!best || list === centred) return;
+    centred = list;
+    list.scrollTop = best.offsetTop - (list.clientHeight - best.offsetHeight) / 2;
+  }
+
   // The server never renders a card or stop list open, so the refresh's morph would close the reader's. htmx offers
   // its morph hooks to extensions only; returning false keeps the attribute.
   htmx.registerExtension("planner-open", {
@@ -321,6 +379,8 @@
   document.addEventListener("htmx:after:swap", (event) => {
     const results = event.detail.ctx.target;
     if (results?.id !== "pl-results") return;
+    if (growing) slideRows(growing);
+    growing = null;
     // htmx cleans up only the elements it processed, so a card the morph removed leaves its map behind.
     for (const [box, minimap] of minimaps) {
       if (box.isConnected) continue;
@@ -522,14 +582,15 @@
       data.legs.filter(leg => leg.kind === "ride").map(leg => feature(leg.path, { colour: colour(leg.mode) }))));
   }
 
-  // Wide screens: one large map beside the list. It follows the opened card, or the first one; a refresh of the
+  // Wide screens: one large map beside the list. It follows the opened card, or the best one; a refresh of the
   // same card updates its lines in place, so a reader's pan and zoom survive the minute's live update.
   const wide = window.matchMedia("(min-width: 1100px)");
   let side = null;
   async function showSide() {
     const box = document.querySelector("#pl-side-map");
     if (!box || !wide.matches) return;
-    const card = document.querySelector(".pl-card[open]") || document.querySelector(".pl-card");
+    const card = [".pl-card[open]", ".pl-card.best", ".pl-card"]
+      .map((selector) => document.querySelector(selector)).find(Boolean);
     const source = card?.querySelector(".pl-journey-map");
     if (!source) return;
     const data = JSON.parse(source.dataset.map);
@@ -565,16 +626,19 @@
       for (const card of document.querySelectorAll(".pl-card[open]")) draw(card);
     }
   });
-  document.addEventListener("htmx:after:swap", () => showSide());
+  document.addEventListener("htmx:after:swap", () => { centreBest(); showSide(); });
   document.addEventListener("htmx:before:cleanup", (event) => {
     if (side && event.target.contains(side.box)) dropSide();
   });
   document.addEventListener(
     "toggle",
     (event) => {
-      if (event.target.matches?.(".pl-card") && event.target.open) showSide();
+      if (!event.target.matches?.(".pl-card") || !event.target.open) return;
+      event.target.scrollIntoView({ block: "nearest", behavior: stillness.matches ? "auto" : "smooth" });
+      showSide();
     },
     true,
   );
+  centreBest();
   showSide();
 })();

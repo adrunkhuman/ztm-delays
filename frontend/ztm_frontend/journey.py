@@ -6,7 +6,8 @@ every improved boarding post is examined.
 Transfers use conservative arrival seconds, not the alighting stop's delay model.
 Walks may precede/follow a ride, but cannot chain without an intervening ride.
 plan() lists departures as a profile search (rRAPTOR: latest departure first, labels
-reused), pruned by a no-waiting lower bound to the destination.
+reused), pruned by a no-waiting lower bound to the destination. plan_back() runs
+the same search back from a deadline or a departure.
 """
 
 from __future__ import annotations
@@ -809,3 +810,60 @@ def plan(  # noqa: PLR0913
         missing = (results - len(kept)) * covered / len(kept) * WINDOW_SLACK if kept else 2 * covered
         width = max(PROFILE_WINDOW_S, math.ceil(missing))
     return kept[:results]
+
+
+def plan_back(  # noqa: PLR0913
+    net: Network,
+    origin_group: str | Point,
+    destination_group: str | Point,
+    results: int,
+    useful: Callable[[list[Journey]], list[Journey]] | None = None,
+    *,
+    by: int | None = None,
+    before: int | None = None,
+    not_before: int | None = None,
+) -> list[Journey]:
+    """The last journeys leaving before a time, or arriving by one even if late; by departure.
+
+    Nondominated, and at least results of them if they exist within PROFILE_SPAN_S. One of by and before is given.
+    The deadline applies before useful, so a journey missing it cannot hide
+    one that holds it. The profile already goes from later to earlier departures, so one set of labels serves every
+    window, and an earlier window's journey can never beat a later one's.
+    """
+    profile = net.profile(origin_group, destination_group)
+    if not (profile.origins or profile.access) or not profile.targets:
+        return []
+    if by is not None:
+        fastest = min(
+            [profile.to_target[stop] for stop in profile.origins]
+            + [walk.walk_s + profile.to_target[stop] for stop, walk in profile.access.items()]
+        )
+        if math.isinf(fastest):
+            return []
+        end = math.floor(by - fastest) + 1  # leaving later cannot make it even without waiting
+    elif before is not None:
+        end = before + PROFILE_WINDOW_S  # the journeys just after it, for useful to compare with
+    else:
+        raise ValueError("a deadline or a departure to search back from is required")
+    end += -end % 60  # keep each minute's departures in one window: useful may compare whole minutes
+    stop = (before if before is not None else end) - PROFILE_SPAN_S
+    if not_before is not None:
+        stop = max(stop, not_before)
+
+    def arrivals(departure: int, boarding: set[int] | None) -> list[Journey]:
+        journeys = map(partial(_journey, net), profile.run(departure, boarding))
+        return [j for j in journeys if by is None or j.arrive_late <= by]
+
+    # The best arrivals leaving at end or later: an earlier journey must beat them too.
+    found = arrivals(end, None)
+    kept: list[Journey] = []
+    while end > stop and len(kept) < results:
+        start = max(end - PROFILE_WINDOW_S, stop)
+        for departure, boarding in profile.departures(start, end):
+            found.extend(arrivals(departure, boarding))
+        found = sorted(
+            (j for j in found if not any(o.dominates(j) for o in found)), key=lambda j: (j.depart, j.arrive_late)
+        )
+        kept = [j for j in (useful(found) if useful else found) if before is None or j.depart < before]
+        end = start
+    return kept

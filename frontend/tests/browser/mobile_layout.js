@@ -23,9 +23,10 @@
       const planner = frames.planner.contentDocument;
       const controls = [...planner.querySelectorAll('.pl-when > *')].map(e => e.getBoundingClientRect());
       const row = planner.querySelector('.pl-when').getBoundingClientRect();
+      check(controls.length === 4, 'planner controls missing at ' + width);
       check(controls.every(r => Math.abs(r.top - controls[0].top) < 1), 'planner controls wrapped at ' + width);
       check(controls.every(r => r.left >= row.left - 1 && r.right <= row.right + 1), 'planner controls overflow at ' + width);
-      check(controls.every(r => r.height >= 39 && r.width >= 55), 'planner control too small at ' + width);
+      check(controls.every(r => r.height >= 39 && r.width >= 40), 'planner control too small at ' + width);
       check(planner.documentElement.scrollWidth <= width + 1, 'planner page overflows at ' + width);
       const status = frames.status.contentDocument;
       await until(() => [...status.querySelectorAll('.status-chart svg')].every(svg =>

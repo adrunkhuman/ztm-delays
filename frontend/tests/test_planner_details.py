@@ -31,7 +31,7 @@ def test_search_batches_ride_details_across_cards(
     app = Flask(__name__)
     app.teardown_appcontext(db.close_request_connections)
     with app.test_request_context():
-        cards, _ = planner.search(path, "1001", destination, DAY, 7 * 3600)
+        cards = planner.search(path, "1001", destination, DAY, 7 * 3600).cards
     assert len(cards) == (1 if destination == "4004" else 2)
     # One batch each for rides, shapes and posts, however many cards share them.
     assert "with requested" in calls[0]

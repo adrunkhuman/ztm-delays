@@ -39,7 +39,9 @@ MAP_POPUP_ROWS = 3
 MAP_POPUP_CHIPS = 5
 MAP_NEUTRAL_SECONDS = 10
 # The planner form's query keys; links rebuilt from the request (the language switch) carry only these.
-PLANNER_ARGS = ("date", "time", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon")
+PLANNER_ARGS = (
+    "date", "mode", "time", "earlier", "later", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon",
+)  # fmt: skip
 PLANNER_LANG_COOKIE = "planner_lang"
 PLANNER_LANG_COOKIE_SECONDS = 365 * 86_400
 
@@ -276,6 +278,8 @@ def _add_planner_location_routes(app: Flask) -> None:
             abort(404)
         query = request.args.get(f"q_{field}", "")
         groups = planner.suggest(_planner_path(), query)
+        locations = planner.stop_locations(_planner_path(), [group["stop_group_id"] for group in groups])
+        groups = [{**group, "at": locations.get(group["stop_group_id"])} for group in groups]
         database = current_app.config["ZTM_GEOCODING_DB"]
         lang = _planner_lang()
         message = None

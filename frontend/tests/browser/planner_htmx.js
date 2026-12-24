@@ -370,6 +370,43 @@
     check(journeys().length === 0 && submissions === 0, 'refresh/typing submitted the form');
   }
 
+  // "Earlier" adds cards above those shown: the same elements slide down inside the scrolling list, the new and some
+  // of the old in sight, and the address follows.
+  async function growing() {
+    const more = document.querySelector('#pl-earlier'), old = [...document.querySelectorAll('.pl-card')];
+    const list = document.querySelector('#pl-list');
+    list.style.cssText = 'display: grid; overflow-y: auto; max-height: 300px';  // the fixture has no stylesheet
+    old[0].open = true;
+    const doc = new DOMParser().parseFromString(snapshots['results_' + lang], 'text/html');
+    const added = doc.querySelector('.pl-card').cloneNode(true);
+    added.id = 'pl-card-added'; added.dataset.key = 'added';
+    doc.querySelector('.pl-card').before(added);
+    const sent = () => requests.filter(r => r.url.pathname === '/planner/results');
+    // A click takes over from the minute's refresh; more clicks do not restart it.
+    htmx.trigger('#pl-results', 'refresh');
+    await until(() => sent().length === 1, 'refresh did not start');
+    more.click();
+    await until(() => sent().length === 2, 'growing did not request the results fragment');
+    check(sent()[0].signal.aborted, 'refresh kept running beside growing');
+    check(more.matches('.htmx-request'), 'the pressed link does not show that it is loading');
+    more.click(); htmx.trigger('#pl-results', 'refresh'); await sleep(30);
+    check(sent().length === 2 && !sent()[1].signal.aborted, 'a repeated click or a refresh restarted growing');
+    check(sent()[1].url.searchParams.get('earlier') === '1', 'growing lost its count');
+    sent()[1].resolve(doc.querySelector('#pl-results').outerHTML);
+    await until(() => document.querySelectorAll('.pl-card').length === old.length + 1, 'no card added');
+    const cards = [...document.querySelectorAll('.pl-card')];
+    check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');
+    check(cards[1].open && !cards[0].open, 'growing lost the open card');
+    check(cards.every(card => card.getAnimations().length === 1), 'cards did not slide');
+    await sleep(400);
+    const view = list.getBoundingClientRect();
+    const seen = card => card.getBoundingClientRect().bottom > view.top && card.getBoundingClientRect().top < view.bottom;
+    check(document.querySelector('#pl-list') === list && view.height <= 300, 'the list outgrew its box');
+    check(seen(cards[0]) && seen(cards[1]), 'growing scrolled the new or the old cards out of sight');
+    check(new URL(location.href).searchParams.get('earlier') === '1', 'address does not follow the list');
+    check(journeys().length === 0, 'growing loaded the whole page');
+  }
+
   let submissions = 0;
   document.addEventListener('submit', () => submissions++);
   document.addEventListener('DOMContentLoaded', () => {
@@ -377,7 +414,7 @@
     setTimeout(async () => {
       const result = document.querySelector('#browser-result');
       try {
-        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results})[scenario])();
+        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results, growing})[scenario])();
         result.textContent = 'PASS: ' + scenario + '/' + lang;
       } catch (error) {
         result.textContent = 'FAIL: ' + error.stack + '\nrequests: ' + requests.map(r => r.url.pathname + r.url.search + ' aborted=' + r.signal?.aborted).join('\n');
