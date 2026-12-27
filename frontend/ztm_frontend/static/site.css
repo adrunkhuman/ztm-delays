@@ -3724,6 +3724,7 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   .pl-when select,
   .pl-when input {
     padding-inline: 0.25rem;
+    font-size: 0.7rem;
   }
 
   .pl-go {
