@@ -825,7 +825,8 @@ def plan_back(  # noqa: PLR0913
 ) -> list[Journey]:
     """The last journeys leaving before a time, or arriving by one even if late; by departure.
 
-    Nondominated, and at least results of them if they exist within PROFILE_SPAN_S. One of by and before is given.
+    Nondominated, and at least results of them if they exist within PROFILE_SPAN_S. At least one of by and before is
+    given; both restrict departures to before while enforcing the deadline by before useful runs.
     The deadline applies before useful, so a journey missing it cannot hide
     one that holds it. The profile already goes from later to earlier departures, so one set of labels serves every
     window, and an earlier window's journey can never beat a later one's.
@@ -833,6 +834,9 @@ def plan_back(  # noqa: PLR0913
     profile = net.profile(origin_group, destination_group)
     if not (profile.origins or profile.access) or not profile.targets:
         return []
+    if by is None and before is None:
+        raise ValueError("a deadline or a departure to search back from is required")
+    end = before + PROFILE_WINDOW_S if before is not None else INF
     if by is not None:
         fastest = min(
             [profile.to_target[stop] for stop in profile.origins]
@@ -840,15 +844,13 @@ def plan_back(  # noqa: PLR0913
         )
         if math.isinf(fastest):
             return []
-        end = math.floor(by - fastest) + 1  # leaving later cannot make it even without waiting
-    elif before is not None:
-        end = before + PROFILE_WINDOW_S  # the journeys just after it, for useful to compare with
-    else:
-        raise ValueError("a deadline or a departure to search back from is required")
+        end = min(end, math.floor(by - fastest) + 1)  # leaving later cannot make it even without waiting
     end += -end % 60  # keep each minute's departures in one window: useful may compare whole minutes
     stop = (before if before is not None else end) - PROFILE_SPAN_S
     if not_before is not None:
         stop = max(stop, not_before)
+    if end <= stop:
+        return []
 
     def arrivals(departure: int, boarding: set[int] | None) -> list[Journey]:
         journeys = map(partial(_journey, net), profile.run(departure, boarding))

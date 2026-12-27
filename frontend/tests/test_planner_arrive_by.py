@@ -14,7 +14,7 @@ import duckdb
 import pytest
 
 from tests.test_planner import DAY, _client, _write_artifact
-from ztm_frontend import planner
+from ztm_frontend import planner, planner_text
 
 if TYPE_CHECKING:
     from datetime import date
@@ -208,7 +208,9 @@ def test_list_links_and_form_keep_the_mode(tmp_path: Path, monkeypatch: pytest.M
         query = parse_qs(parsed.query)
         assert parsed.path == path
         assert (query["mode"], query["time"], query["earlier"]) == (["arrive"], ["15:00"], ["1"])
-        assert client.get(unescape(target)).get_data(as_text=True).count('class="pl-card') == 12
+        body = client.get(unescape(target)).get_data(as_text=True)
+        assert body.count('class="pl-card') == 12
+        assert "earlier=1" in next(href for href in re.findall(r'href="([^"]+)"', body) if "lang=pl" in href)
     # Damaged or absurd counts do not break the page.
     assert client.get(url + "&earlier=nonsense&later=-3").get_data(as_text=True).count('class="pl-card') == 7
     assert client.get(url + "&later=999999999").status_code == 200
@@ -248,3 +250,82 @@ def test_other_modes_search_by_departure(tmp_path: Path, monkeypatch: pytest.Mon
         == plain
     )
     assert "mode=" not in plain
+
+
+def test_earlier_past_departures_still_hold_arrive_by_deadline(tmp_path: Path) -> None:
+    path = tmp_path / "planner.duckdb"
+    _write_day(path)
+    # 13:55 is a slow direct ride that arrives at 14:45 (misses 14:40); 13:50 arrives at 14:05; 14:10 arrives at 14:25.
+    _add_metro(
+        path,
+        [
+            (700, DAY, 13 * 3600 + 3000, 14 * 3600 + 300),
+            (701, DAY, 13 * 3600 + 3300, 14 * 3600 + 2700),
+            (702, DAY, 14 * 3600 + 600, 14 * 3600 + 1500),
+        ],
+    )
+    now = datetime(DAY.year, DAY.month, DAY.day, 14, 5, tzinfo=ZoneInfo("Europe/Warsaw"))
+    grown = _page(path, now, time="14:40", earlier="1")
+    assert _leaves(grown) == ["07:29", "08:30", "13:50", "14:10"]
+
+
+def test_one_minute_spread_shows_in_both_summary_and_timeline_when_arriving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client(tmp_path, monkeypatch)
+    artifact = tmp_path / "planner" / "planner.duckdb"
+    # A short bus ride with a 60 s late spread (08:30 -> 08:32 expected, 08:33 late; under depart's 120 s threshold).
+    with duckdb.connect(str(artifact)) as connection:
+        connection.execute(
+            "insert into planner_trip values (801, ?, 'bus', '199', 'Marymont', null, null, null)", [DAY]
+        )
+        connection.execute(
+            "insert into planner_stop values (801, 0, '100103', '1001', 'Łomianki', 30600, 0, 0, 0, 0.0, 30600, true, null)"
+        )
+        connection.execute(
+            "insert into planner_stop values (801, 1, '200201', '2002', 'Metro Marymont', 30720, 0, 60, null, 120.0, 30720, true, null)"
+        )
+    html = client.get("/planner/results?date=2026-09-23&mode=arrive&time=08:35&from=1001&to=2002").get_data(
+        as_text=True
+    )
+    card = next(part for part in html.split('id="pl-card-') if part.startswith("801-"))
+    assert 'if late <span class="mono">08:33</span>' in card
+    assert 'if late <b class="mono">08:33</b>' in card
+
+
+def test_empty_results_link_navigates_full_page_and_empty_without_grow_drops_box(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client(tmp_path, monkeypatch)
+    # Unreachable pair: no pl-box around the empty message.
+    empty = client.get("/planner/results?date=2026-09-23&mode=arrive&time=08:02&from=4004&to=2002").get_data(
+        as_text=True
+    )
+    assert "pl-empty" in empty
+    assert "pl-box" not in empty
+    # Empty results with "earlier" available omit hx-get so desktop upgrades to the split map layout.
+    with client.application.test_request_context("/planner"):
+        rendered = client.application.jinja_env.get_template("_planner_results.html").render(
+            lang="en",
+            t=planner_text.TEXT["en"],
+            origin={"name": "Łomianki", "stop_group_id": "1001"},
+            destination={"name": "Metro Marymont", "stop_group_id": "2002"},
+            results=[],
+            day=DAY,
+            time="22:00",
+            arriving=False,
+            mode_args={},
+            endpoint_args={"from": "1001", "to": "2002"},
+            grown={},
+            grow={"earlier": {"earlier": 1}},
+            missed=True,
+            searched=True,
+        )
+    assert 'id="pl-earlier"' in rendered
+    assert "hx-get=" not in rendered
+    # Initial walk overview no longer repeats "be there by"; the timeline still keeps "be here by".
+    walk_html = client.get(
+        "/planner/results?date=2026-09-23&time=07:00&from_lat=52.332&from_lon=20.921&to=2002"
+    ).get_data(as_text=True)
+    assert "be there by" not in walk_html
+    assert "be here by" in walk_html

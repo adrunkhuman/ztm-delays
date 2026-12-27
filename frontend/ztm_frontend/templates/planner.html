@@ -3,11 +3,7 @@
 {% block title %}planner · ZTM delays{% endblock %}
 
 {% block nav_actions %}
-  <span class="pl-lang">
-    {%- for code in ['pl', 'en'] %}
-      <a href="{{ url_for('planner_page', **dict(args, lang=code)) }}" lang="{{ code }}" class="{% if code == lang %}active{% endif %}" {% if code == lang %}aria-current="true"{% endif %}>{{ code|upper }}</a>
-    {%- endfor %}
-  </span>
+  {% include "_planner_lang.html" %}
 {% endblock %}
 
 {% block body %}

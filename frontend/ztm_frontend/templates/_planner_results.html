@@ -1,3 +1,4 @@
+{% if oob %}{% include "_planner_lang.html" %}{% endif %}
 {% macro flag(on, scheduled) -%}
   {% if on %}<span class="pl-flag" title="{{ t.timetable }} {{ scheduled|clock }}" aria-label="{{ t.differs }} {{ scheduled|clock }}">!</span>{% endif %}
 {%- endmacro %}
@@ -8,8 +9,9 @@
      request would let an impatient reader cancel it forever. The minute's refresh gives way to a click. #}
   {% if side in grow %}
     {% set query = dict(dict(date=day, time=time, **mode_args), **dict(endpoint_args, **grow[side])) %}
-    <a class="pl-more" id="pl-{{ side }}" href="{{ url_for('planner_page', **query) }}" hx-get="{{ url_for('planner_results', lang=lang, **query) }}"
-      hx-target="#pl-results" hx-swap="outerMorph" hx-sync="#pl-results:drop" hx-indicator="this" hx-replace-url="{{ url_for('planner_page', **query) }}">{{ t[side] }}</a>
+    <a class="pl-more" id="pl-{{ side }}" href="{{ url_for('planner_page', **query) }}"
+      {%- if results %} hx-get="{{ url_for('planner_results', lang=lang, **query) }}"
+      hx-target="#pl-results" hx-swap="outerMorph" hx-sync="#pl-results:drop" hx-indicator="this" hx-replace-url="{{ url_for('planner_page', **query) }}"{% endif %}>{{ t[side] }}</a>
   {% endif %}
 {%- endmacro %}
 
@@ -47,6 +49,7 @@
     hx-swap="outerMorph" hx-sync="this:abort"{% endif %}>
     {# Always by departure, earliest first, around the best card for the time asked. #}
     {% if missed and results %}<p class="pl-missed">{{ (t.missed if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>{% endif %}
+    {% if results or grow %}
     <div class="pl-box">
     {{ more('earlier') }}
     <div id="pl-list" class="pl-list">
@@ -80,7 +83,6 @@
                 {%- if r.first_ride.live %}
                   <span class="{{ live_class(r.first_ride.live) }}">{{ live_status(r.first_ride.live) }}</span>
                 {%- else %}
-                  {% if r.initial_walk %}{{ t.be_there_by }} <span class="mono">{{ r.first_ride.be_by|clock }}</span> · {% endif -%}
                   {{ r.from_name }}{% if r.from_post.isdigit() %}&nbsp;<span class="pl-post mono">{{ r.from_post }}</span>{% endif %}
                 {%- endif -%}
               </span>
@@ -113,16 +115,17 @@
                   {#- A non-breaking space keeps a post number with the last word of a long name. #}
                   <span class="pl-node-name">{{ item.name }}{% if item.post.isdigit() %}&nbsp;<span class="pl-post mono">{{ item.post }}</span>{% endif %}</span>
                   {% if loop.last %}
-                    {% if r.arrive_by - r.arrive >= 120 %}<span class="pl-node-note" title="{{ t.running_late_title }}">{{ t.running_late }} <b class="mono">{{ r.arrive_by|clock }}</b></span>{% endif %}
+                    {% if r.arrive_by - r.arrive >= (60 if arriving else 120) %}<span class="pl-node-note" title="{{ t.running_late_title }}">{{ t.running_late }} <b class="mono">{{ r.arrive_by|clock }}</b></span>{% endif %}
                   {% elif item.be_by is defined %}
                     {% set notes = [] %}
                     {% if item.walk_m is defined %}{% set _ = notes.append(t.walk_over.format(n=item.walk_m)) %}{% endif %}
                     {% if item.wait_minutes|default(0) > 0 %}{% set _ = notes.append(t.wait ~ ' ' ~ item.wait_minutes ~ ' min') %}{% endif %}
-                    {% if notes or item.be_by < item.depart %}
+                    {% set show_be_by = item.wait_minutes is not defined and item.be_by < item.depart %}
+                    {% if notes or show_be_by %}
                       {#- Each part wraps whole, so a time never lands on a line without its words. #}
                       <span class="pl-node-note">
-                        {%- for note in notes %}<span>{{ note }}</span>{% if not loop.last or item.be_by < item.depart %} · {% endif %}{% endfor %}
-                        {%- if item.be_by < item.depart %}<span>{{ t.be_here_by }} <b class="mono">{{ item.be_by|clock }}</b></span>{% endif -%}
+                        {%- for note in notes %}<span>{{ note }}</span>{% if not loop.last or show_be_by %} · {% endif %}{% endfor %}
+                        {%- if show_be_by %}<span>{{ t.be_here_by }} <b class="mono">{{ item.be_by|clock }}</b></span>{% endif -%}
                       </span>
                     {% endif %}
                   {% endif %}
@@ -163,6 +166,9 @@
     </div>
     {{ more('later') }}
     </div>
+    {% else %}
+      <p class="pl-empty">{{ (t.no_route_by if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>
+    {% endif %}
   </section>
 {% elif searched %}
   <p class="pl-empty">{{ t.choose }}</p>

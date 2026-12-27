@@ -322,7 +322,10 @@ def test_planner_page_marks_live_rides_and_refreshes_only_then(
     assert 'hx-swap="outerMorph"' in section.group()
     assert "hx-select" not in section.group()
     fragment = client.get(poll_url).get_data(as_text=True).strip()
-    assert fragment == section.group()
+    frag_section = re.search(r'<section id="pl-results".*?</section>', fragment, re.DOTALL)
+    assert frag_section is not None
+    assert frag_section.group() == section.group()
+    assert 'id="pl-lang" class="pl-lang" hx-swap-oob="true">' in fragment
     assert "<form" not in fragment
     assert "<script" not in fragment
     Clock.moment = _at(8, 30)  # the feed is now stale: no live data, no polling

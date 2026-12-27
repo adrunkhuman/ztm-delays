@@ -332,79 +332,34 @@
   document.addEventListener("htmx:before:swap", (event) => {
     const ctx = event.detail.ctx;
     if (ctx.sourceElement.matches(".pl-input") && !currentSuggestion(ctx)) event.preventDefault();
-    if (growing && ctx.sourceElement === growing.link) growing.place = growing.offset();
+    if (ctx.sourceElement.matches(".pl-more")) pendingGrow = captureGrow(ctx.sourceElement);
   });
 
-  // "Earlier" and "later" scroll the box at once, past the end of the list onto blank cards, and the new cards fill
-  // those in when they come. Everything is placed from the last card on that side: it stays under the reader's eye
-  // whatever is added around it, even halfway through the scroll.
-  const GROW_MS = 450, BLANKS = 5;
+  // "Earlier" and "later" pin the edge card across the morph, then smoothly scroll the newly arrived cards into view.
   const stillness = window.matchMedia("(prefers-reduced-motion: reduce)");
-  let growing = null;
-  function grow(link) {
-    growing?.stop();
-    const list = document.querySelector("#pl-list"), cards = [...list.querySelectorAll(".pl-card")];
+  let pendingGrow = null;
+  function captureGrow(link) {
+    const list = document.querySelector("#pl-list"), cards = [...(list?.querySelectorAll(".pl-card") ?? [])];
     const earlier = link.id === "pl-earlier", anchor = earlier ? cards[0] : cards.at(-1);
-    if (!anchor) return;
-    const offset = () => anchor.offsetTop - list.scrollTop;
-    const goal = () => {  // new cards on three fifths of the box, or as far as the list goes
-      const place = earlier ? list.clientHeight * 0.6 : list.clientHeight * 0.4 - anchor.offsetHeight;
-      return Math.min(anchor.offsetTop, Math.max(place, anchor.offsetTop - list.scrollHeight + list.clientHeight));
-    };
-    const from = offset(), known = new Set(list.children), started = performance.now();
-    const blanks = Array.from({ length: BLANKS }, () => {
-      const blank = document.createElement("div");
-      blank.className = "pl-blank";
-      blank.style.height = `${anchor.querySelector("summary").offsetHeight}px`;
-      return blank;
-    });
-    list.style.overflowAnchor = "none";  // the browser must not scroll too
-    if (earlier) list.prepend(...blanks); else list.append(...blanks);
-    let frame = 0;
-    const put = (place) => { list.scrollTop = anchor.offsetTop - place; };
-    const step = (now) => {
-      const done = stillness.matches ? 1 : Math.min(1, Math.max(0, now - started) / GROW_MS);
-      put(from + (goal() - from) * (1 - (1 - done) ** 3));
-      if (done < 1) frame = requestAnimationFrame(step); else release();
-    };
-    const release = () => { cancelAnimationFrame(frame); frame = 0; settle(); };
-    const settle = () => { if (!frame && !growing) list.style.overflowAnchor = ""; };
-    // The reader scrolls: let go.
-    for (const type of ["wheel", "touchstart", "pointerdown"]) {
-      list.addEventListener(type, release, { passive: true, once: true });
-    }
-    step(started);
-    growing = {
-      link, offset, place: null,
-      // The new cards take the place of the blank ones. With fewer than expected the list ends sooner, and what
-      // could not stay in place slides there.
-      fill() {
-        for (const blank of blanks) blank.remove();
-        if (!anchor.isConnected) return;
-        put(this.place);
-        const short = this.place - offset(), animated = !stillness.matches;
-        for (const row of animated ? list.children : []) {
-          if (Math.abs(short) > 1) {
-            row.animate([{ transform: `translateY(${short}px)` }, { transform: "none" }], { duration: GROW_MS / 2, easing: "ease-out" });
-          }
-          if (!known.has(row)) (row.querySelector("summary") ?? row).animate([{ opacity: 0 }, { opacity: 1 }], GROW_MS / 2);
-        }
-      },
-      stop() {
-        for (const blank of blanks) blank.remove();
-        growing = null;
-        settle();
-      },
-    };
+    if (!anchor) return null;
+    return { earlier, anchor, offset: anchor.offsetTop - list.scrollTop, known: new Set(list.children) };
   }
-  document.addEventListener("htmx:before:request", (event) => {
-    const link = event.detail.ctx.sourceElement;
-    if (link.matches(".pl-more")) grow(link);
-  });
-  // Also after a failed request: the blank cards go.
-  document.addEventListener("htmx:finally:request", (event) => {
-    if (growing && event.detail.ctx.sourceElement === growing.link) growing.stop();
-  });
+  function finishGrow(state) {
+    const list = document.querySelector("#pl-list");
+    if (!list || !state.anchor.isConnected) return;
+    const { earlier, anchor, offset, known } = state;
+    list.scrollTop = Math.max(0, anchor.offsetTop - offset);
+    const maxScroll = Math.max(0, list.scrollHeight - list.clientHeight);
+    const target = earlier
+      ? Math.max(0, anchor.offsetTop - list.clientHeight * 0.6)
+      : Math.min(maxScroll, Math.max(0, anchor.offsetTop + anchor.offsetHeight - list.clientHeight * 0.4));
+    list.scrollTo({ top: target, behavior: stillness.matches ? "auto" : "smooth" });
+    if (!stillness.matches) {
+      for (const row of list.children) {
+        if (!known.has(row)) (row.querySelector("summary") ?? row).animate([{ opacity: 0 }, { opacity: 1 }], 225);
+      }
+    }
+  }
 
   // A new list starts with its best card in the middle.
   let centred = null;
@@ -423,17 +378,24 @@
   });
   document.addEventListener("htmx:after:swap", (event) => {
     const results = event.detail.ctx.target;
-    if (results?.id !== "pl-results") return;
-    if (growing?.place != null) growing.fill();
-    // htmx cleans up only the elements it processed, so a card the morph removed leaves its map behind.
-    for (const [box, minimap] of minimaps) {
-      if (box.isConnected) continue;
-      minimap.map.remove();
-      minimaps.delete(box);
+    if (results?.id === "pl-results") {
+      if (pendingGrow) {
+        const state = pendingGrow;
+        pendingGrow = null;
+        finishGrow(state);
+      }
+      // htmx cleans up only the elements it processed, so a card the morph removed leaves its map behind.
+      for (const [box, minimap] of minimaps) {
+        if (box.isConnected) continue;
+        minimap.map.remove();
+        minimaps.delete(box);
+      }
+      for (const card of results.querySelectorAll(".pl-card[open]")) draw(card);
+      // Not bubbling: the refresh is for the stop list alone.
+      for (const stops of results.querySelectorAll(".pl-stops-toggle[open]")) htmx.trigger(stops, "refresh", {}, false);
     }
-    for (const card of results.querySelectorAll(".pl-card[open]")) draw(card);
-    // Not bubbling: the refresh is for the stop list alone.
-    for (const stops of results.querySelectorAll(".pl-stops-toggle[open]")) htmx.trigger(stops, "refresh", {}, false);
+    centreBest();
+    showSide();
   });
   document.addEventListener("htmx:before:cleanup", (event) => {
     const root = event.target;
@@ -497,8 +459,8 @@
   }
 
   async function draw(card) {
-    // Wide screens show the side map instead; a hidden box would get a zero-sized map.
-    if (wide.matches) return;
+    // Wide screens show the side map instead when present; a hidden box would get a zero-sized map.
+    if (wide.matches && document.querySelector("#pl-side-map")) return;
     const boxes = card.querySelectorAll(".pl-journey-map");
     if (!boxes.length) return;
     try {
@@ -673,7 +635,23 @@
       for (const card of document.querySelectorAll(".pl-card[open]")) draw(card);
     }
   });
-  document.addEventListener("htmx:after:swap", () => { centreBest(); showSide(); });
+  function scrollCardIntoList(card) {
+    const list = card.closest("#pl-list");
+    if (!list) return;
+    const pad = parseFloat(getComputedStyle(list).paddingTop) || 0;
+    const top = card.offsetTop - pad;
+    const bottom = card.offsetTop + card.offsetHeight + pad;
+    let target = list.scrollTop;
+    if (card.offsetHeight + 2 * pad >= list.clientHeight || top < list.scrollTop) {
+      target = top;
+    } else if (bottom > list.scrollTop + list.clientHeight) {
+      target = bottom - list.clientHeight;
+    }
+    if (Math.abs(target - list.scrollTop) > 1) {
+      list.scrollTo({ top: target, behavior: stillness.matches ? "auto" : "smooth" });
+    }
+  }
+
   document.addEventListener("htmx:before:cleanup", (event) => {
     if (side && event.target.contains(side.box)) dropSide();
   });
@@ -691,7 +669,7 @@
     "toggle",
     (event) => {
       if (!event.target.matches?.(".pl-card") || !event.target.open) return;
-      event.target.scrollIntoView({ block: "nearest", behavior: stillness.matches ? "auto" : "smooth" });
+      scrollCardIntoList(event.target);
       showSide();
     },
     true,

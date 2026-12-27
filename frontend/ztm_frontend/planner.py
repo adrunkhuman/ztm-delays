@@ -214,7 +214,11 @@ def search(  # noqa: PLR0913
     unsearched = False
     if started is not None and len(before) < before_count and at - started <= SEARCHED_BACK:
         if earlier:
-            gone = browse.back(before_count, before=started if arriving else min(at, started))
+            gone = browse.back(
+                before_count,
+                by=at if arriving and before else None,
+                before=started if arriving else min(at, started),
+            )
         else:
             unsearched = True
     options = gone + before + after
@@ -293,7 +297,7 @@ class _Browse:
         not_before: datetime | None = None,
     ) -> list[_Option]:
         """At least count journeys, if they exist, leaving before a time or arriving by one."""
-        at = by or before
+        at = before or by
         if at is None:
             raise ValueError("a time to search back from is required")
         day = at.date()
@@ -303,8 +307,10 @@ class _Browse:
         net, current = self._network(day)
         # Without the previous day, midnight is as far as the network is complete.
         floor = max(0, _seconds(not_before, day)) if not_before is not None else 0
-        end, useful = _seconds(at, day), _unbeaten
-        key = ("by" if by else "before", self.origin, self.destination, end, floor, count, useful)
+        by_s = _seconds(by, day) if by is not None else None
+        before_s = _seconds(before, day) if before is not None else None
+        useful = _unbeaten
+        key = ("back", self.origin, self.destination, by_s, before_s, floor, count, useful)
         found = route_cache.get(
             net,
             key,
@@ -314,8 +320,8 @@ class _Browse:
                 self.destination,
                 count,
                 useful,
-                by=end if by else None,
-                before=None if by else end,
+                by=by_s,
+                before=before_s,
                 not_before=floor,
             ),
         )

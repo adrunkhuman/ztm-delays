@@ -233,7 +233,7 @@ def test_planner_page_renders_cards_and_trip_stops(tmp_path: Path, monkeypatch: 
     )
     assert '<span class="pl-time mono">07:29</span>' in page  # be at the stop
     assert 'be here by <b class="mono">07:29</b>' in page
-    assert 'usually by <b class="mono">08:03</b>' in page
+    assert 'if late <b class="mono">08:03</b>' in page
     assert "9 times in 10" not in page  # a whole journey's bound is not a calibrated 90%
     assert 'title="timetable 07:50"' in page  # arrival flagged against the timetable
     assert 'class="landing-line-pill mono pl-pill mode-bus" title="bus">110</span>' in page
@@ -333,7 +333,7 @@ def test_endpoint_walks_render_start_deadline_and_final_arrival(
     assert page.count("Leave at") == 2
     assert '<span class="pl-time mono">07:54</span>' in page
     assert "walk 10 min · 720 m" in page
-    assert "usually by" not in page  # under 2 min past the expected arrival
+    assert "if late" not in page  # under 2 min past the expected arrival
     _assert_lazy_stops(client, page, [(10, "Metro Marymont", "Centrum"), (11, "Metro Marymont", "Centrum")])
 
 

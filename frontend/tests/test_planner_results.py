@@ -34,10 +34,16 @@ def test_results_fragment_matches_full_page(
     full = client.get(f"/planner?{query}")
     response = client.get(f"/planner/results?{query}")
     assert full.status_code == response.status_code == HTTPStatus.OK
+    full_html = full.get_data(as_text=True)
     fragment = response.get_data(as_text=True).strip()
-    section = re.search(r'<section id="pl-results".*?</section>', full.get_data(as_text=True), re.DOTALL)
+    section = re.search(r'<section id="pl-results".*?</section>', full_html, re.DOTALL)
+    frag_section = re.search(r'<section id="pl-results".*?</section>', fragment, re.DOTALL)
     assert section is not None
-    assert fragment == section.group()
+    assert frag_section is not None
+    assert frag_section.group() == section.group()
+    assert 'id="pl-lang" class="pl-lang">' in full_html
+    assert "hx-swap-oob" not in full_html
+    assert 'id="pl-lang" class="pl-lang" hx-swap-oob="true">' in fragment
     assert "<html" not in fragment
     assert "<form" not in fragment
     assert "<script" not in fragment
