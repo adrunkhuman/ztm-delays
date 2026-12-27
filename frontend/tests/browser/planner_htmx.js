@@ -418,6 +418,24 @@
     check(document.querySelectorAll('.pl-card').length === cards.length, 'a failed request changed the list');
   }
 
+  // Beside the side map: its card is the one opened or picked last, wherever it is in the list.
+  async function picking() {
+    const [first, second] = document.querySelectorAll('.pl-card'), click = card => card.querySelector('.pl-summary').click();
+    const framed = async (card, message) => {
+      await sleep(30);
+      const mapped = [...document.querySelectorAll('.pl-card.mapped')];
+      check(mapped.length === 1 && mapped[0] === card, message);
+    };
+    click(first); await framed(first, 'opening a card did not pick it');
+    click(second); await framed(second, 'opening a lower card did not pick it');
+    click(first); await framed(first, 'clicking an open card did not pick it');
+    check(first.open && second.open, 'picking an open card closed it');
+    click(first); await framed(second, 'closing the picked card did not pick the open one');
+    check(!first.open, 'the picked card did not close');
+    click(second); await framed(second, 'closing the last open card moved the map');
+    check(maps.filter(map => map.removals === 0 && map.box.id === 'pl-side-map').length === 1, 'side maps piled up');
+  }
+
   let submissions = 0;
   document.addEventListener('submit', () => submissions++);
   document.addEventListener('DOMContentLoaded', () => {
@@ -425,7 +443,7 @@
     setTimeout(async () => {
       const result = document.querySelector('#browser-result');
       try {
-        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results, growing})[scenario])();
+        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results, growing, picking})[scenario])();
         result.textContent = 'PASS: ' + scenario + '/' + lang;
       } catch (error) {
         result.textContent = 'FAIL: ' + error.stack + '\nrequests: ' + requests.map(r => r.url.pathname + r.url.search + ' aborted=' + r.signal?.aborted).join('\n');

@@ -412,6 +412,7 @@
     const list = document.querySelector("#pl-list"), best = list?.querySelector(".pl-card.best");
     if (!best || list === centred) return;
     centred = list;
+    chosen = null;
     list.scrollTop = best.offsetTop - (list.clientHeight - best.offsetHeight) / 2;
   }
 
@@ -629,11 +630,14 @@
   // same card updates its lines in place, so a reader's pan and zoom survive the minute's live update.
   const wide = window.matchMedia("(min-width: 1100px)");
   let side = null;
+  let chosen = null;  // the key of the open card the map showed last, or is about to
   async function showSide() {
     const box = document.querySelector("#pl-side-map");
     if (!box || !wide.matches) return;
-    const card = [".pl-card[open]", ".pl-card.best", ".pl-card"]
-      .map((selector) => document.querySelector(selector)).find(Boolean);
+    const cards = [...document.querySelectorAll(".pl-card")], picked = cards.find((card) => card.dataset.key === chosen);
+    const card = picked?.open ? picked
+      : cards.find((other) => other.open) ?? picked ?? document.querySelector(".pl-card.best") ?? cards[0];
+    if (card?.open) chosen = card.dataset.key;
     const source = card?.querySelector(".pl-journey-map");
     if (!source) return;
     const data = JSON.parse(source.dataset.map);
@@ -673,11 +677,23 @@
   document.addEventListener("htmx:before:cleanup", (event) => {
     if (side && event.target.contains(side.box)) dropSide();
   });
+  // With several cards open, a click on one the map does not show picks it; only the next click closes it.
+  document.addEventListener("click", (event) => {
+    const card = event.target.closest?.(".pl-summary")?.parentElement;
+    if (!wide.matches || !document.querySelector("#pl-side-map")) return;
+    if (!card?.open || card.matches(".mapped") || !card.querySelector(".pl-journey-map")) return;
+    event.preventDefault();
+    chosen = card.dataset.key;
+    showSide();
+  });
   document.addEventListener(
     "toggle",
     (event) => {
-      if (!event.target.matches?.(".pl-card") || !event.target.open) return;
-      event.target.scrollIntoView({ block: "nearest", behavior: stillness.matches ? "auto" : "smooth" });
+      if (!event.target.matches?.(".pl-card")) return;
+      if (event.target.open) {
+        chosen = event.target.dataset.key;
+        event.target.scrollIntoView({ block: "nearest", behavior: stillness.matches ? "auto" : "smooth" });
+      }
       showSide();
     },
     true,
