@@ -3130,8 +3130,9 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   cursor: progress;
 }
 
-/* The one card the list is built around. */
-.pl-card.best {
+/* The one card the list is built around; on its summary too, whose hover shading would cover the card's edge. */
+.pl-card.best,
+.pl-card.best > .pl-summary {
   box-shadow: inset 3px 0 var(--blue);
 }
 
