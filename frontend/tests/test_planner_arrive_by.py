@@ -108,16 +108,26 @@ def test_today_shows_departures_in_the_past_only_when_asked(tmp_path: Path) -> N
     now = datetime(DAY.year, DAY.month, DAY.day, 14, 5, tzinfo=ZoneInfo("Europe/Warsaw"))
     page = _page(path, now, time="14:40")
     assert (_leaves(page)[0], _best(page)) == ("14:10", "14:20")
-    assert "earlier" not in page["grow"]  # none of them can be caught
+    # The rest have left: they come only when asked for, and move neither the best card nor the line.
+    grown = _page(path, now, time="14:40", **_args(page["grow"]["earlier"]))
+    assert _leaves(grown) == ["13:20", "13:30", "13:40", "13:50", "14:00", *_leaves(page)]
+    assert (_best(grown), _crossing(grown)) == (_best(page), _crossing(page))
     late = _page(path, now, time="14:20")
     assert late["missed"]
-    assert _best(late) == "14:10"
+    assert (_best(late), _crossing(late)) == ("14:10", None)
+    # The 14:00 trip held the deadline, but has left.
+    late = _page(path, now, time="14:20", **_args(late["grow"]["earlier"]))
+    assert (_leaves(late)[4], _best(late), _crossing(late), late["missed"]) == ("14:00", "14:10", "14:10", True)
     page = _page(path, now, mode="depart", time="14:05")
     assert (_leaves(page)[0], _best(page)) == ("14:10", "14:10")
     page = _page(path, now, mode="depart", time="14:05", **_args(page["grow"]["earlier"]))
     assert (_leaves(page)[:6], _best(page)) == (["13:20", "13:30", "13:40", "13:50", "14:00", "14:10"], "14:10")
     # A later time today reaches back, but not to what has left.
-    assert _leaves(_page(path, now, mode="depart", time="14:25"))[0] == "14:10"
+    page = _page(path, now, mode="depart", time="14:25")
+    assert _leaves(page)[0] == "14:10"
+    grown = _page(path, now, mode="depart", time="14:25", **_args(page["grow"]["earlier"]))
+    assert _leaves(grown) == ["13:20", "13:30", "13:40", "13:50", "14:00", *_leaves(page)]
+    assert (_best(grown), _crossing(grown)) == (_best(page), _crossing(page)) == ("14:30", "14:30")
     # After the last trip there is nothing until the reader asks what they missed.
     end = now.replace(hour=22)
     page = _page(path, end, mode="depart", time="22:00")
@@ -166,7 +176,10 @@ def test_deadline_after_midnight_uses_the_evening_before(tmp_path: Path) -> None
     assert _best(_page(path, date=str(next_day), time="00:20")) == "00:10"
     # Searched that evening, nothing earlier than now.
     now = datetime(DAY.year, DAY.month, DAY.day, 23, 45, tzinfo=ZoneInfo("Europe/Warsaw"))
-    assert _leaves(_page(path, now, date=str(next_day), time="00:20"))[0] == "00:10"
+    page = _page(path, now, date=str(next_day), time="00:20")
+    assert _leaves(page)[0] == "00:10"
+    page = _page(path, now, date=str(next_day), time="00:20", **_args(page["grow"]["earlier"]))
+    assert _leaves(page)[-2:] == ["23:40", "00:10"]
     # A departure search reaches back over midnight too.
     page = _page(path, mode="depart", date=str(next_day), time="00:05")
     assert _leaves(page)[:2] == ["23:40", "00:10"]

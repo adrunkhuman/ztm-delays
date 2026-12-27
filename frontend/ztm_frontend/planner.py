@@ -42,6 +42,7 @@ RESULTS = 2 * AROUND + 1
 MORE = 5  # cards each "earlier" or "later" adds
 MAX_MORE = 12  # times a side can grow
 EARLIER_SHOWN = timedelta(hours=2)  # the first view goes no further back from the best card
+SEARCHED_BACK = timedelta(seconds=journey.PROFILE_SPAN_S)  # plan_back() looks no further
 EXTRA_CANDIDATES = 2  # unbeaten journeys beyond the shown: a later one can still beat a card on usual times
 SUGGESTIONS = 8
 MIN_QUERY_LENGTH = 2
@@ -175,7 +176,7 @@ def search(  # noqa: PLR0913
     either end: the cards already shown stay. dates are the published days, for lists reaching over midnight.
 
     With now, today's trips follow the live positions when there are any (live_times.latest), and journeys that left
-    before now are listed only after a request to: never for a deadline, else once the reader asks for earlier ones.
+    before now are listed only for a departure time that has passed, or once the reader asks for earlier ones.
 
     The router keeps journeys that win on the late-case arrival; a journey is also dropped when another leaves
     no earlier and is expected to arrive no later, with no more changes or enough time won for them, unless every
@@ -188,7 +189,6 @@ def search(  # noqa: PLR0913
         started = None  # a past day is only looked up
     before_count, after_count = (RESULTS + AROUND + EXTRA_CANDIDATES + MORE * grown for grown in (earlier, later))
     browse = _Browse(path, origin, destination, dates or (day,), now)
-    unsearched = gone = False
     if arriving:
         before = browse.back(before_count, by=at, not_before=started)
         if before:
@@ -208,20 +208,28 @@ def search(  # noqa: PLR0913
         best = min(
             after[:RESULTS], key=lambda o: (o.metrics.arrive + o.cost.seconds, -o.metrics.leave_by), default=None
         )
-        gone = started is not None and at.date() == started.date() and at <= started
-        unsearched = gone and not earlier
-        before = [] if unsearched else browse.back(before_count, before=at, not_before=None if gone else started)
-    options = before + after
+        before = browse.back(before_count, before=at, not_before=started) if started is None or started < at else []
+    # Once nothing that can still be caught is left to list, the earlier ones are those already gone.
+    gone: list[_Option] = []
+    unsearched = False
+    if started is not None and len(before) < before_count and at - started <= SEARCHED_BACK:
+        if earlier:
+            gone = browse.back(before_count, before=started if arriving else min(at, started))
+        else:
+            unsearched = True
+    options = gone + before + after
     if not options:
         return Listing([], unsearched, missed=missed)
     middle = options.index(best) if best else len(options) - 1
-    # Journeys already gone are listed only as added cards, never in the first view.
-    start, end = _window(options, middle, len(before) if gone and after else 0, earlier, later)
+    start, end = _window(options, middle, len(gone) if best else 0, earlier, later)
     cards = browse.cards(options[start:end])
     for card, option in zip(cards, options[start:end], strict=True):
         card["best"] = option is best
-    if start < len(before) < end:  # where the list crosses the requested time
-        cards[len(before) - start]["crossing"] = True
+    crossing = len(gone) + len(before)  # where the list crosses the requested time
+    if arriving and not before:
+        crossing = max((i for i, o in enumerate(gone, 1) if o.late <= at), default=0)
+    if start < crossing < end:
+        cards[crossing - start]["crossing"] = True
     return Listing(cards, start > 0 or unsearched, end < len(options), missed)
 
 
