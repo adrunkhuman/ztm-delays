@@ -39,7 +39,9 @@ MAP_POPUP_ROWS = 3
 MAP_POPUP_CHIPS = 5
 MAP_NEUTRAL_SECONDS = 10
 # The planner form's query keys; links rebuilt from the request (the language switch) carry only these.
-PLANNER_ARGS = ("date", "time", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon")
+PLANNER_ARGS = (
+    "date", "mode", "time", "earlier", "later", "from", "to", "q_from", "q_to", "from_lat", "from_lon", "to_lat", "to_lon",
+)  # fmt: skip
 PLANNER_LANG_COOKIE = "planner_lang"
 PLANNER_LANG_COOKIE_SECONDS = 365 * 86_400
 
@@ -255,7 +257,7 @@ def _add_planner_routes(app: Flask) -> None:
 
     @app.get("/planner/results")
     def planner_results() -> Response:
-        return _render_planner("_planner_results.html")
+        return _render_planner("_planner_results.html", oob=True)
 
     @app.get("/planner/trip/<int(signed=True):trip_key>")
     def planner_trip(trip_key: int) -> str:
@@ -276,6 +278,8 @@ def _add_planner_location_routes(app: Flask) -> None:
             abort(404)
         query = request.args.get(f"q_{field}", "")
         groups = planner.suggest(_planner_path(), query)
+        locations = planner.stop_locations(_planner_path(), [group["stop_group_id"] for group in groups])
+        groups = [{**group, "at": locations.get(group["stop_group_id"])} for group in groups]
         database = current_app.config["ZTM_GEOCODING_DB"]
         lang = _planner_lang()
         message = None
@@ -316,11 +320,13 @@ def _add_planner_location_routes(app: Flask) -> None:
         return response
 
 
-def _render_planner(template: str, *, remember_language: bool = False) -> Response:
+def _render_planner(template: str, *, remember_language: bool = False, oob: bool = False) -> Response:
     """Render either response; only page navigation persists an explicit language choice."""
     now = datetime.now(WARSAW)
     lang = _planner_lang()
     args = {key: request.args[key] for key in PLANNER_ARGS if key in request.args}
+    if args.get("mode") != "arrive":
+        args.pop("mode", None)
     for field in ("from", "to"):
         if f"q_{field}" in args and f"{field}_lat" in args:
             args[f"q_{field}"] = planner_text.point_label(args[f"q_{field}"], lang)
@@ -330,6 +336,7 @@ def _render_planner(template: str, *, remember_language: bool = False) -> Respon
             lang=lang,
             t=planner_text.TEXT[lang],
             args=args,
+            oob=oob,
             **planner.get_page(_planner_path(), args, now.date(), now.hour * 3600 + now.minute * 60, now),
         )
     )

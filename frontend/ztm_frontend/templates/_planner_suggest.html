@@ -1,6 +1,6 @@
 {% for g in groups %}
   <button type="button" class="pl-suggestion" data-field="{{ field }}"
-    {% if g.stop_group_id is defined %}data-stop-id="{{ g.stop_group_id }}"{% else %}data-lat="{{ g.lat }}" data-lon="{{ g.lon }}"{% endif %}>
+    {% if g.stop_group_id is defined %}data-stop-id="{{ g.stop_group_id }}"{% if g.at %} data-at-lat="{{ g.at.lat }}" data-at-lon="{{ g.at.lon }}"{% endif %}{% else %}data-lat="{{ g.lat }}" data-lon="{{ g.lon }}"{% endif %}>
     <span class="pl-suggestion-name">{{ g.name }}</span>
     <span class="pl-suggestion-lines mono">{% if g.lines is defined %}{{ g.lines[:6]|join(' · ') }}{% if g.lines|length > 6 %} · +{{ g.lines|length - 6 }}{% endif %}{% else %}{{ t.address }}{% endif %}</span>
   </button>

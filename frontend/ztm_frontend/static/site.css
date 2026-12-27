@@ -2758,10 +2758,19 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 @media (min-width: 1100px) {
   .pl-main.pl-with-map {
     display: grid;
+    flex: none;
     grid-template-columns: minmax(0, 36rem) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     gap: 0 1.5rem;
     align-items: start;
     width: min(1400px, 100%);
+    height: calc(100dvh - var(--nav-height) - var(--footer-height));
+    min-height: 27rem;
+  }
+
+  .pl-main.pl-with-map:has(.pl-picking) {
+    flex: 1;
+    height: auto;
   }
 
   .pl-with-map > :not(.pl-side) {
@@ -2772,12 +2781,16 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     position: sticky;
     top: 1rem;
     display: block;
-    grid-row: 1 / span 3;
+    grid-row: 1 / span 2;
     grid-column: 2;
-    height: calc(100vh - var(--nav-height) - 3rem);
+    height: 100%;
     min-height: 24rem;
     border: 1px solid var(--border);
     background: var(--bg);
+  }
+
+  .pl-main.pl-with-map:has(.pl-picking) .pl-side {
+    height: calc(100vh - var(--nav-height) - 3rem);
   }
 
   .pl-side-map {
@@ -2788,9 +2801,36 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     display: none;
   }
 
+  /* Below the form, down to the bottom of the map; shrinks to fit short lists. */
+  .pl-with-map .pl-results {
+    align-self: stretch;
+    min-height: 0;
+  }
+
+  .pl-with-map .pl-box {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  .pl-with-map .pl-list {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+
+  .pl-main.pl-with-map:has(.pl-picking) .pl-list {
+    max-height: max(20rem, calc(100svh - 23rem));
+  }
+
   /* The card the side map shows. */
   .pl-with-map .pl-card.mapped {
     border-color: var(--fg2);
+  }
+
+  .pl-with-map .pl-card.best.mapped {
+    border-left-color: var(--blue);
   }
 }
 
@@ -3074,17 +3114,83 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   padding-top: 1.3rem;
 }
 
+/* One frame: "earlier", the cards scrolling under it, "later". A longer list does not make a longer page. */
+.pl-box {
+  border: 1px solid var(--border);
+}
+
+.pl-list {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.55rem;
+  padding: 0.55rem;
+  overflow-y: auto;
+  max-height: max(20rem, calc(100svh - 23rem));
+  scrollbar-width: thin;
+  scrollbar-color: var(--dim) transparent;
+}
+
+.pl-list .pl-empty {
+  margin: 0;
+  padding: 0.75rem 0.6rem;
+}
+
 .pl-more {
-  padding: 0.35rem 0;
+  display: block;
+  padding: 0.55rem 0;
+  background: var(--panel);
   color: var(--fg2);
   font-size: 0.85rem;
   text-align: center;
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .pl-more:hover {
+  background: var(--hover);
   color: var(--blue);
+}
+
+#pl-earlier {
+  border-bottom: 1px solid var(--border);
+}
+
+#pl-later {
+  border-top: 1px solid var(--border);
+}
+
+.pl-more.htmx-request {
+  opacity: 0.5;
+  cursor: progress;
+}
+
+/* The one card the list is built around; on its summary too, whose hover shading would cover the card's edge. */
+.pl-card.best,
+.pl-card.best > .pl-summary {
+  box-shadow: inset 3px 0 var(--blue);
+}
+
+/* Where the list crosses the time asked for. */
+.pl-crossing {
+  display: flex;
+  gap: 0.7rem;
+  align-items: center;
+  margin: 0.2rem 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.pl-crossing::before,
+.pl-crossing::after {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  content: "";
+}
+
+.pl-missed {
+  margin: 0;
+  color: var(--fg2);
+  font-size: 0.9rem;
 }
 
 .pl-card {
@@ -3580,27 +3686,47 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     padding: 1rem 16px 0;
   }
 
+  /* One row: the native arrow and clock icons give way to the text; tapping still opens the pickers. */
   .pl-when {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 7rem) auto;
-    gap: 0.4rem;
+    gap: 0.3rem;
   }
 
   .pl-when select,
   .pl-when input {
-    min-width: 0;
-    width: 100%;
-    padding-inline: 0.4rem;
+    flex: none;
+    padding-inline: 0.45rem;
+    font-size: 0.75rem;
+    letter-spacing: -0.02em;
+  }
+
+  .pl-when select {
+    appearance: none;
+    padding-right: 1.05rem;
+    background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5' viewBox='0 0 8 5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='%23888' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") right 0.35rem center no-repeat;
+  }
+
+  .pl-when input::-webkit-calendar-picker-indicator {
+    display: none;
   }
 
   .pl-go {
-    padding-inline: 0.6rem;
+    min-width: 2.75rem;
+    justify-content: center;
+    padding-inline: 0.4rem;
     font-size: 0.8rem;
-    white-space: nowrap;
   }
 
   .pl-go span {
     display: none;
+  }
+
+  /* The frame's sides are the cards' sides. */
+  .pl-list {
+    padding-inline: 0;
+  }
+
+  .pl-card {
+    border-inline: 0;
   }
 
   /* The same columns, only narrower. */
@@ -3614,13 +3740,52 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
     font-size: 1.4rem;
   }
 
-  /* One detail line: where to board (or where the live vehicle is); the late case stays in the opened card. */
-  .pl-detail-part + .pl-detail-part {
+  /* Stack the detail line cleanly on phones (no dangling separator); hide late case outside arrive-by. */
+  .pl-detail {
+    flex-direction: column;
+  }
+
+  .pl-detail-part + .pl-detail-part::before {
+    content: none;
+  }
+
+  .pl-results:not(.arriving) .pl-detail-part + .pl-detail-part {
     display: none;
   }
 
   .pl-arrival .pl-time {
     font-size: 1.1rem;
+  }
+}
+
+/* The narrowest phones: less padding, and the arrow alone when the button's word no longer fits. */
+@media (max-width: 350px) {
+  .pl-when {
+    gap: 0.2rem;
+  }
+
+  .pl-when select,
+  .pl-when input {
+    padding-inline: 0.2rem;
+    font-size: 0.7rem;
+  }
+
+  .pl-when select {
+    padding-right: 0.65rem;
+    background-position-x: right 0.15rem;
+    background-size: 6px 4px;
+  }
+
+  .pl-go {
+    min-width: 2.5rem;
+  }
+
+  .pl-go b {
+    display: none;
+  }
+
+  .pl-go span {
+    display: inline;
   }
 }
 

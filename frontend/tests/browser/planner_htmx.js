@@ -354,7 +354,8 @@
     const fresh = blank.cloneNode(); strayCard.append(fresh);
     strayCard.dispatchEvent(new Event('toggle')); strayCard.dispatchEvent(new Event('toggle'));
     const closing = cards()[0]; closing.open = true;
-    closing.dispatchEvent(new Event('toggle')); closing.open = false;
+    closing.dispatchEvent(new Event('toggle')); strayCard.open = true;  // which closes it
+    check(!closing.open, 'two cards are open');
     const before = maps.length;
     window.maplibregl = mapLibrary;
     for (const asset of assets) asset.onload();
@@ -370,6 +371,95 @@
     check(journeys().length === 0 && submissions === 0, 'refresh/typing submitted the form');
   }
 
+  // "Earlier" adds cards above those shown: the same elements stay anchored, then scroll smoothly to bring the new
+  // ones into sight while the address and language switch follow.
+  async function growing() {
+    const more = document.querySelector('#pl-earlier'), old = [...document.querySelectorAll('.pl-card')];
+    const list = document.querySelector('#pl-list');
+    list.style.cssText = 'display: grid; overflow-y: auto; max-height: 300px';  // the fixture has no stylesheet
+    old[0].open = true;
+    const doc = new DOMParser().parseFromString(snapshots['results_' + lang], 'text/html');
+    const added = doc.querySelector('.pl-card').cloneNode(true);
+    added.id = 'pl-card-added'; added.dataset.key = 'added';
+    doc.querySelector('.pl-card').before(added);
+    for (const a of doc.querySelectorAll('#pl-lang a')) {
+      const url = new URL(a.getAttribute('href'), location.href);
+      url.searchParams.set('earlier', '1');
+      a.setAttribute('href', url.pathname + url.search);
+    }
+    const sent = () => requests.filter(r => r.url.pathname === '/planner/results');
+    // A click takes over from the minute's refresh; more clicks do not restart it.
+    htmx.trigger('#pl-results', 'refresh');
+    await until(() => sent().length === 1, 'refresh did not start');
+    more.click();
+    await until(() => sent().length === 2, 'growing did not request the results fragment');
+    check(sent()[0].signal.aborted, 'refresh kept running beside growing');
+    check(more.matches('.htmx-request'), 'the pressed link does not show that it is loading');
+    check(document.querySelectorAll('.pl-blank').length === 0, 'fake blank cards were injected');
+    more.click(); htmx.trigger('#pl-results', 'refresh'); await sleep(30);
+    check(sent().length === 2 && !sent()[1].signal.aborted, 'a repeated click or a refresh restarted growing');
+    check(sent()[1].url.searchParams.get('earlier') === '1', 'growing lost its count');
+    sent()[1].resolve(doc.body.innerHTML);
+    await until(() => document.querySelectorAll('.pl-card').length === old.length + 1, 'no card added');
+    const cards = [...document.querySelectorAll('.pl-card')];
+    check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');
+    check(cards[1].open && !cards[0].open, 'growing lost the open card');
+    check(cards[0].querySelector('summary').getAnimations().length === 1, 'the new card did not fade in');
+    await sleep(400);
+    const view = list.getBoundingClientRect();
+    const seen = card => card.getBoundingClientRect().bottom > view.top && card.getBoundingClientRect().top < view.bottom;
+    check(document.querySelector('#pl-list') === list && view.height <= 300, 'the list outgrew its box');
+    check(seen(cards[0]) && seen(cards[1]), 'growing scrolled the new or the old cards out of sight');
+    check(new URL(location.href).searchParams.get('earlier') === '1', 'address does not follow the list');
+    check(
+      [...document.querySelectorAll('#pl-lang a')].every(a => new URL(a.href).searchParams.get('earlier') === '1'),
+      'language switch did not pick up earlier=1 via OOB swap',
+    );
+    check(journeys().length === 0, 'growing loaded the whole page');
+    // A failed request leaves the list as it was.
+    document.querySelector('#pl-earlier').click();
+    await until(() => sent().length === 3, 'growing again did not start');
+    sent()[2].reject(new Error('offline'));
+    await until(() => !document.querySelector('#pl-earlier').matches('.htmx-request'), 'loading state stayed after error');
+    check(document.querySelectorAll('.pl-card').length === cards.length, 'a failed request changed the list');
+    // Two fast clicks in a row stay smooth without fighting over scrollTop.
+    const doc2 = new DOMParser().parseFromString(snapshots['results_' + lang], 'text/html');
+    const extras = Array.from({ length: 6 }, (_, i) => {
+      const c = doc2.querySelector('.pl-card').cloneNode(true);
+      c.id = `pl-card-extra-${i}`; c.dataset.key = `extra-${i}`;
+      return c;
+    });
+    doc2.querySelector('.pl-card').before(...extras);
+    document.querySelector('#pl-earlier').click();
+    await until(() => sent().length === 4, 'first fast grow did not start');
+    sent()[3].resolve(doc2.body.innerHTML);
+    await sleep(60);
+    document.querySelector('#pl-earlier').click();
+    await until(() => sent().length === 5, 'second fast grow did not start');
+    sent()[4].resolve(doc2.body.innerHTML);
+    await sleep(250);
+    check(document.querySelectorAll('.pl-card').length === old.length + 6, 'fast consecutive grows broke card count');
+  }
+
+  // One card is open at a time, and the side map shows the one opened last.
+  async function picking() {
+    const [first, second] = document.querySelectorAll('.pl-card'), list = document.querySelector('#pl-list');
+    list.style.cssText = 'display: block; position: relative; overflow-y: auto; max-height: 300px';  // the fixture has no stylesheet
+    const click = async (card, opened) => {
+      const top = card.getBoundingClientRect().top;
+      card.querySelector('.pl-summary').click();
+      if (opened) check(Math.abs(card.getBoundingClientRect().top - top) < 2 || list.scrollTop === 0, 'the opened card jumped');
+      await sleep(30);
+      check([...document.querySelectorAll('.pl-card[open]')].every(other => other === opened), 'another card is open');
+      check(!opened || opened.open, 'the clicked card is not open');
+      const mapped = [...document.querySelectorAll('.pl-card.mapped')];
+      check(mapped.length === 1 && mapped[0] === card, 'the map does not follow the card clicked last');
+    };
+    await click(first, first); await click(second, second); await click(first, first); await click(first, null);
+    await click(second, second);
+    check(maps.filter(map => map.removals === 0 && map.box.id === 'pl-side-map').length === 1, 'side maps piled up');
+  }
+
   let submissions = 0;
   document.addEventListener('submit', () => submissions++);
   document.addEventListener('DOMContentLoaded', () => {
@@ -377,7 +467,7 @@
     setTimeout(async () => {
       const result = document.querySelector('#browser-result');
       try {
-        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results})[scenario])();
+        await (scenario.startsWith('assets') ? assets : ({autocomplete, cancellation, navigation, results, growing, picking})[scenario])();
         result.textContent = 'PASS: ' + scenario + '/' + lang;
       } catch (error) {
         result.textContent = 'FAIL: ' + error.stack + '\nrequests: ' + requests.map(r => r.url.pathname + r.url.search + ' aborted=' + r.signal?.aborted).join('\n');

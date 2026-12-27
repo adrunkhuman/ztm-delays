@@ -48,7 +48,7 @@ def test_form_controls_survive_boosted_navigation(tmp_path: Path) -> None:
           <input name="date" value="2026-09-23"><input name="time" value="07:00">
           <div class="pl-suggestions" id="pl-suggest-from"></div>
           <div class="pl-suggestions" id="pl-suggest-to">
-            <button type="button" class="pl-suggestion" data-field="to" data-stop-id="4004">
+            <button type="button" class="pl-suggestion" data-field="to" data-stop-id="4004" data-at-lat="52.23" data-at-lon="21.01">
               <span class="pl-suggestion-name">Centrum</span>
             </button>
           </div>
@@ -153,6 +153,11 @@ def test_form_controls_survive_boosted_navigation(tmp_path: Path) -> None:
           check(!panel.querySelector('input'), 'picker still has editable coordinate inputs');
           check(!panel.querySelector('.pl-picker-use, .pl-picker-cancel'), 'confirmation controls remain');
           await new Promise(resolve => setTimeout(resolve, 0));
+          // The destination is a stop, swapped twice since it was picked: shown where it is, still searched as a stop.
+          check(testMarkers.to?.at[0] === 21.01 && testMarkers.to.at[1] === 52.23, 'chosen stop has no marker');
+          check(form.elements.to.value === '4004' && form.elements.to_lat.disabled, 'showing a stop turned it into a point');
+          check(!testMarkers.from, 'edited origin kept a marker');
+          check(testMap.options.center[0] === 21.01, 'map does not open at the stop');
           const road = testMap.options.style.layers.find(layer => layer.id === 'highway_major_inner');
           check(road.minzoom <= 8, 'main roads hidden at city zoom');
           const roadColor = road.paint['line-color'];

@@ -122,6 +122,8 @@ def _server(page: str) -> Iterator[tuple[str, list[str]]]:
         ("cancellation", "en"),
         ("navigation", "en"),
         ("results", "en"),
+        ("growing", "en"),
+        ("picking", "en"),
         ("assets-css", "en"),
         ("assets-js", "en"),
     ],
@@ -132,7 +134,7 @@ def test_planner_htmx_browser(tmp_path: Path, snapshots: dict[str, str], case: s
     config = json.dumps({"case": case, "lang": lang, "snapshots": snapshots, "mapStyle": style}).replace("</", "<\\/")
     bootstrap = f"<script>window.browserFixture={config};</script><script>{HARNESS.read_text()}</script>"
     initial = snapshots[lang]
-    if case == "results":
+    if case in {"results", "growing"}:
         initial = initial.replace(
             'hx-trigger="every 60s [plannerShouldRefresh()]"',
             'hx-trigger="refresh, every 60s [plannerShouldRefresh()]"',
@@ -146,6 +148,7 @@ def test_planner_htmx_browser(tmp_path: Path, snapshots: dict[str, str], case: s
                 CHROMIUM,
                 *CHROMIUM_CI_FLAGS,
                 "--headless",
+                *(["--window-size=1400,900"] if case == "picking" else []),
                 "--disable-gpu",
                 "--no-first-run",
                 "--disable-background-networking",

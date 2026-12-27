@@ -1,0 +1,5 @@
+<span id="pl-lang" class="pl-lang"{% if oob %} hx-swap-oob="true"{% endif %}>
+  {%- for code in ['pl', 'en'] %}
+    <a href="{{ url_for('planner_page', **dict(args, lang=code)) }}" lang="{{ code }}" class="{% if code == lang %}active{% endif %}" {% if code == lang %}aria-current="true"{% endif %}>{{ code|upper }}</a>
+  {%- endfor %}
+</span>
