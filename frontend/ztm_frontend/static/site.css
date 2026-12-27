@@ -3079,12 +3079,17 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
   padding-top: 1.3rem;
 }
 
-/* The cards scroll between "earlier" and "later", so a longer list does not make a longer page. */
+/* One frame: "earlier", the cards scrolling under it, "later". A longer list does not make a longer page. */
+.pl-box {
+  border: 1px solid var(--border);
+}
+
 .pl-list {
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.55rem;
+  padding: 0.55rem;
   overflow-y: auto;
   max-height: max(24rem, 80svh);
   scrollbar-width: thin;
@@ -3092,16 +3097,32 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 }
 
 .pl-more {
-  padding: 0.35rem 0;
+  display: block;
+  padding: 0.55rem 0;
+  background: var(--panel);
   color: var(--fg2);
   font-size: 0.85rem;
   text-align: center;
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 .pl-more:hover {
+  background: var(--hover);
   color: var(--blue);
+}
+
+#pl-earlier {
+  border-bottom: 1px solid var(--border);
+}
+
+#pl-later {
+  border-top: 1px solid var(--border);
+}
+
+/* Holds the place of a card still being fetched. */
+.pl-blank {
+  box-sizing: content-box;
+  border: 1px solid var(--border);
+  background: var(--panel);
 }
 
 .pl-more.htmx-request {
@@ -3661,6 +3682,16 @@ a:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 1px 
 
   .pl-go span {
     display: none;
+  }
+
+  /* The frame's sides are the cards' sides. */
+  .pl-list {
+    padding-inline: 0;
+  }
+
+  .pl-card,
+  .pl-blank {
+    border-inline: 0;
   }
 
   /* The same columns, only narrower. */

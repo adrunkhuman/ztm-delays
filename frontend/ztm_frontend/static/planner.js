@@ -332,35 +332,79 @@
   document.addEventListener("htmx:before:swap", (event) => {
     const ctx = event.detail.ctx;
     if (ctx.sourceElement.matches(".pl-input") && !currentSuggestion(ctx)) event.preventDefault();
-    if (ctx.sourceElement.matches(".pl-more") && ctx.sourceElement.closest("#pl-results")) growing = rowTops();
+    if (growing && ctx.sourceElement === growing.link) growing.place = growing.offset();
   });
 
-  // "Earlier" and "later" add cards around those in view: the list scrolls to the new ones with some of the old still
-  // in sight, each kept row slides from where it was and the new ones fade in. The browser must not scroll too.
-  const GROW_MS = 320;
-  let growing = null;
-  const rows = () => [...document.querySelectorAll("#pl-list > *")];
+  // "Earlier" and "later" scroll the box at once, past the end of the list onto blank cards, and the new cards fill
+  // those in when they come. Everything is placed from the last card on that side: it stays under the reader's eye
+  // whatever is added around it, even halfway through the scroll.
+  const GROW_MS = 450, BLANKS = 5;
   const stillness = window.matchMedia("(prefers-reduced-motion: reduce)");
-  function rowTops() {
-    document.querySelector("#pl-list").style.overflowAnchor = "none";
-    return new Map(rows().map((row) => [row, row.getBoundingClientRect().top]));
-  }
-  function slideRows(before) {
-    const list = document.querySelector("#pl-list"), kept = rows().filter((row) => before.has(row));
-    if (kept.length) {
-      const top = list.getBoundingClientRect().top - list.scrollTop;
-      list.scrollTop = before.has(rows()[0]) ? kept.at(-1).getBoundingClientRect().bottom - top - list.clientHeight * 0.4
-        : kept[0].getBoundingClientRect().top - top - list.clientHeight * 0.6;
+  let growing = null;
+  function grow(link) {
+    growing?.stop();
+    const list = document.querySelector("#pl-list"), cards = [...list.querySelectorAll(".pl-card")];
+    const earlier = link.id === "pl-earlier", anchor = earlier ? cards[0] : cards.at(-1);
+    if (!anchor) return;
+    const offset = () => anchor.offsetTop - list.scrollTop;
+    const goal = () => {  // new cards on three fifths of the box, or as far as the list goes
+      const place = earlier ? list.clientHeight * 0.6 : list.clientHeight * 0.4 - anchor.offsetHeight;
+      return Math.min(anchor.offsetTop, Math.max(place, anchor.offsetTop - list.scrollHeight + list.clientHeight));
+    };
+    const from = offset(), known = new Set(list.children), started = performance.now();
+    const blanks = Array.from({ length: BLANKS }, () => {
+      const blank = document.createElement("div");
+      blank.className = "pl-blank";
+      blank.style.height = `${anchor.querySelector("summary").offsetHeight}px`;
+      return blank;
+    });
+    list.style.overflowAnchor = "none";  // the browser must not scroll too
+    if (earlier) list.prepend(...blanks); else list.append(...blanks);
+    let frame = 0;
+    const put = (place) => { list.scrollTop = anchor.offsetTop - place; };
+    const step = (now) => {
+      const done = stillness.matches ? 1 : Math.min(1, Math.max(0, now - started) / GROW_MS);
+      put(from + (goal() - from) * (1 - (1 - done) ** 3));
+      if (done < 1) frame = requestAnimationFrame(step); else release();
+    };
+    const release = () => { cancelAnimationFrame(frame); frame = 0; settle(); };
+    const settle = () => { if (!frame && !growing) list.style.overflowAnchor = ""; };
+    // The reader scrolls: let go.
+    for (const type of ["wheel", "touchstart", "pointerdown"]) {
+      list.addEventListener(type, release, { passive: true, once: true });
     }
-    for (const row of stillness.matches ? [] : rows()) {
-      const from = before.get(row);
-      const shift = from === undefined ? 0 : from - row.getBoundingClientRect().top;
-      const frames = from === undefined ? [{ opacity: 0, transform: "translateY(-0.6rem)" }, { opacity: 1, transform: "none" }]
-        : shift ? [{ transform: `translateY(${shift}px)` }, { transform: "none" }] : null;
-      if (frames) row.animate(frames, { duration: GROW_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" });
-    }
-    list.style.overflowAnchor = "";
+    step(started);
+    growing = {
+      link, offset, place: null,
+      // The new cards take the place of the blank ones. With fewer than expected the list ends sooner, and what
+      // could not stay in place slides there.
+      fill() {
+        for (const blank of blanks) blank.remove();
+        if (!anchor.isConnected) return;
+        put(this.place);
+        const short = this.place - offset(), animated = !stillness.matches;
+        for (const row of animated ? list.children : []) {
+          if (Math.abs(short) > 1) {
+            row.animate([{ transform: `translateY(${short}px)` }, { transform: "none" }], { duration: GROW_MS / 2, easing: "ease-out" });
+          }
+          if (!known.has(row)) (row.querySelector("summary") ?? row).animate([{ opacity: 0 }, { opacity: 1 }], GROW_MS / 2);
+        }
+      },
+      stop() {
+        for (const blank of blanks) blank.remove();
+        growing = null;
+        settle();
+      },
+    };
   }
+  document.addEventListener("htmx:before:request", (event) => {
+    const link = event.detail.ctx.sourceElement;
+    if (link.matches(".pl-more")) grow(link);
+  });
+  // Also after a failed request: the blank cards go.
+  document.addEventListener("htmx:finally:request", (event) => {
+    if (growing && event.detail.ctx.sourceElement === growing.link) growing.stop();
+  });
 
   // A new list starts with its best card in the middle.
   let centred = null;
@@ -379,8 +423,7 @@
   document.addEventListener("htmx:after:swap", (event) => {
     const results = event.detail.ctx.target;
     if (results?.id !== "pl-results") return;
-    if (growing) slideRows(growing);
-    growing = null;
+    if (growing?.place != null) growing.fill();
     // htmx cleans up only the elements it processed, so a card the morph removed leaves its map behind.
     for (const [box, minimap] of minimaps) {
       if (box.isConnected) continue;

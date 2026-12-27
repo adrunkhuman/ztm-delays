@@ -47,6 +47,7 @@
     hx-swap="outerMorph" hx-sync="this:abort"{% endif %}>
     {# Always by departure, earliest first, around the best card for the time asked. #}
     {% if missed and results %}<p class="pl-missed">{{ (t.missed if arriving else t.no_route).format(origin=origin.name, destination=destination.name, time=time) }}</p>{% endif %}
+    <div class="pl-box">
     {{ more('earlier') }}
     <div id="pl-list" class="pl-list">
     {% for r in results %}
@@ -161,6 +162,7 @@
     {% endfor %}
     </div>
     {{ more('later') }}
+    </div>
   </section>
 {% elif searched %}
   <p class="pl-empty">{{ t.choose }}</p>

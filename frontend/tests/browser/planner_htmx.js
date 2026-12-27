@@ -389,6 +389,10 @@
     await until(() => sent().length === 2, 'growing did not request the results fragment');
     check(sent()[0].signal.aborted, 'refresh kept running beside growing');
     check(more.matches('.htmx-request'), 'the pressed link does not show that it is loading');
+    const blanks = () => document.querySelectorAll('.pl-blank').length;
+    check(blanks() === 5 && list.firstElementChild.matches('.pl-blank'), 'no blank cards while the new ones load');
+    await sleep(600);
+    check(old[0].getBoundingClientRect().top > list.getBoundingClientRect().top + 50, 'the list did not move before the answer');
     more.click(); htmx.trigger('#pl-results', 'refresh'); await sleep(30);
     check(sent().length === 2 && !sent()[1].signal.aborted, 'a repeated click or a refresh restarted growing');
     check(sent()[1].url.searchParams.get('earlier') === '1', 'growing lost its count');
@@ -397,7 +401,8 @@
     const cards = [...document.querySelectorAll('.pl-card')];
     check(cards[0].id === 'pl-card-added' && old.every((card, i) => cards[i + 1] === card), 'growing replaced the shown cards');
     check(cards[1].open && !cards[0].open, 'growing lost the open card');
-    check(cards.every(card => card.getAnimations().length === 1), 'cards did not slide');
+    check(blanks() === 0, 'blank cards stayed');
+    check(cards[0].querySelector('summary').getAnimations().length === 1, 'the new card did not fade in');
     await sleep(400);
     const view = list.getBoundingClientRect();
     const seen = card => card.getBoundingClientRect().bottom > view.top && card.getBoundingClientRect().top < view.bottom;
@@ -405,6 +410,12 @@
     check(seen(cards[0]) && seen(cards[1]), 'growing scrolled the new or the old cards out of sight');
     check(new URL(location.href).searchParams.get('earlier') === '1', 'address does not follow the list');
     check(journeys().length === 0, 'growing loaded the whole page');
+    // A failed request leaves the list as it was.
+    document.querySelector('#pl-earlier').click();
+    await until(() => sent().length === 3 && blanks() === 5, 'growing again did not start');
+    sent()[2].reject(new Error('offline'));
+    await until(() => blanks() === 0, 'blank cards stayed after a failed request');
+    check(document.querySelectorAll('.pl-card').length === cards.length, 'a failed request changed the list');
   }
 
   let submissions = 0;
