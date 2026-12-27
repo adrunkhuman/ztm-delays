@@ -354,7 +354,8 @@
     const fresh = blank.cloneNode(); strayCard.append(fresh);
     strayCard.dispatchEvent(new Event('toggle')); strayCard.dispatchEvent(new Event('toggle'));
     const closing = cards()[0]; closing.open = true;
-    closing.dispatchEvent(new Event('toggle')); closing.open = false;
+    closing.dispatchEvent(new Event('toggle')); strayCard.open = true;  // which closes it
+    check(!closing.open, 'two cards are open');
     const before = maps.length;
     window.maplibregl = mapLibrary;
     for (const asset of assets) asset.onload();
@@ -418,21 +419,22 @@
     check(document.querySelectorAll('.pl-card').length === cards.length, 'a failed request changed the list');
   }
 
-  // Beside the side map: its card is the one opened or picked last, wherever it is in the list.
+  // One card is open at a time, and the side map shows the one opened last.
   async function picking() {
-    const [first, second] = document.querySelectorAll('.pl-card'), click = card => card.querySelector('.pl-summary').click();
-    const framed = async (card, message) => {
+    const [first, second] = document.querySelectorAll('.pl-card'), list = document.querySelector('#pl-list');
+    list.style.cssText = 'display: block; position: relative; overflow-y: auto; max-height: 300px';  // the fixture has no stylesheet
+    const click = async (card, opened) => {
+      const top = card.getBoundingClientRect().top;
+      card.querySelector('.pl-summary').click();
+      if (opened) check(Math.abs(card.getBoundingClientRect().top - top) < 2 || list.scrollTop === 0, 'the opened card jumped');
       await sleep(30);
+      check([...document.querySelectorAll('.pl-card[open]')].every(other => other === opened), 'another card is open');
+      check(!opened || opened.open, 'the clicked card is not open');
       const mapped = [...document.querySelectorAll('.pl-card.mapped')];
-      check(mapped.length === 1 && mapped[0] === card, message);
+      check(mapped.length === 1 && mapped[0] === card, 'the map does not follow the card clicked last');
     };
-    click(first); await framed(first, 'opening a card did not pick it');
-    click(second); await framed(second, 'opening a lower card did not pick it');
-    click(first); await framed(first, 'clicking an open card did not pick it');
-    check(first.open && second.open, 'picking an open card closed it');
-    click(first); await framed(second, 'closing the picked card did not pick the open one');
-    check(!first.open, 'the picked card did not close');
-    click(second); await framed(second, 'closing the last open card moved the map');
+    await click(first, first); await click(second, second); await click(first, first); await click(first, null);
+    await click(second, second);
     check(maps.filter(map => map.removals === 0 && map.box.id === 'pl-side-map').length === 1, 'side maps piled up');
   }
 

@@ -52,7 +52,7 @@
     <div id="pl-list" class="pl-list">
     {% for r in results %}
       {% if r.crossing %}<p class="pl-crossing" id="pl-crossing"><span>{{ (t.crossing_arrive if arriving else t.crossing_depart).format(time=time) }}</span></p>{% endif %}
-      <details class="pl-card{% if r.live %} live{% endif %}{% if r.best %} best{% endif %}" id="pl-card-{{ r.key }}" data-key="{{ r.key }}"{% if r.best %} title="{{ t.best_arrive if arriving and not missed else t.best_depart }}"{% endif %}>
+      <details class="pl-card{% if r.live %} live{% endif %}{% if r.best %} best{% endif %}" id="pl-card-{{ r.key }}" name="pl-card" data-key="{{ r.key }}"{% if r.best %} title="{{ t.best_arrive if arriving and not missed else t.best_depart }}"{% endif %}>
         <summary class="pl-summary">
           <span class="pl-depart">
             <span class="pl-label">{{ t.leave_at if r.initial_walk else t.be_at_stop }}</span>
