@@ -619,7 +619,12 @@
     }
     if (!box.isConnected || !wide.matches) return;
     side?.map.remove();
-    side = { box, key: card.dataset.key, json: source.dataset.map, map: journeyMap(box, data, {}) };
+    side = {
+      box,
+      key: card.dataset.key,
+      json: source.dataset.map,
+      map: journeyMap(box, data, { fitBoundsOptions: { padding: 56, maxZoom: 16 } }),
+    };
   }
 
   function dropSide() {
