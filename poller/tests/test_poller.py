@@ -5,18 +5,19 @@ import io
 import json
 from argparse import Namespace
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import pyarrow.parquet as pq
 import pytest
+import requests
 from google.api_core.exceptions import GoogleAPIError, PreconditionFailed
 
 import poller
 
 if TYPE_CHECKING:
-    import requests
     from google.cloud import storage
 
 EXPECTED_TIMEOUT_SECONDS = 5.0
@@ -414,6 +415,143 @@ def test_poll_api_uses_configured_proxy() -> None:
         FakeSession.expected_proxies = None
 
     assert len(rows) == 1
+
+
+def test_load_config_uses_legacy_api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZTM_API_TOKEN", "token")
+    monkeypatch.delenv("ZTM_LEGACY_API_KEY", raising=False)
+    assert poller._load_config(Namespace(once=True, no_upload=True)).legacy_api_key is None
+
+    monkeypatch.setenv("ZTM_LEGACY_API_KEY", "   ")
+    assert poller._load_config(Namespace(once=True, no_upload=True)).legacy_api_key is None
+
+    monkeypatch.setenv("ZTM_LEGACY_API_KEY", " legacy-key ")
+    assert poller._load_config(Namespace(once=True, no_upload=True)).legacy_api_key == "legacy-key"
+
+
+def test_poll_api_falls_back_to_legacy_api_when_primary_fails() -> None:
+    proxy = "socks5h://127.0.0.1:1055"
+    seen_legacy_calls: list[dict[str, object]] = []
+
+    class LegacyFallbackResponse:
+        status_code = 200
+        reason = "OK"
+
+        def json(self) -> dict[str, list[dict[str, object]]]:
+            return FakeResponse().json()
+
+    class FallbackSession:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.HTTPError("404 Client Error: Not Found")
+
+        def get(
+            self,
+            url: str,
+            *,
+            params: dict[str, object],
+            timeout: float,
+            proxies: dict[str, str] | None,
+        ) -> LegacyFallbackResponse:
+            seen_legacy_calls.append({"url": url, "params": params, "timeout": timeout, "proxies": proxies})
+            return LegacyFallbackResponse()
+
+    rows = poller._poll_api(
+        cast("requests.Session", FallbackSession()),
+        replace(_config(api_proxy=proxy), legacy_api_key="legacy-key-value"),
+        poller.VehicleType(2, "tram"),
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["vehicle_type"] == EXPECTED_TRAM_TYPE
+    assert seen_legacy_calls == [
+        {
+            "url": poller.LEGACY_API_URL,
+            "params": {
+                "resource_id": poller.LEGACY_API_RESOURCE_ID,
+                "apikey": "legacy-key-value",
+                "type": 2,
+            },
+            "timeout": EXPECTED_TIMEOUT_SECONDS,
+            "proxies": {"http": proxy, "https": proxy},
+        }
+    ]
+
+
+def test_poll_api_skips_legacy_when_primary_succeeds() -> None:
+    class PrimaryOnlySession(FakeSession):
+        def get(self, *_args: object, **_kwargs: object) -> FakeEgressResponse:
+            raise AssertionError("legacy API should not be called when primary succeeds")
+
+    rows = poller._poll_api(
+        cast("requests.Session", PrimaryOnlySession()),
+        replace(_config(), legacy_api_key="legacy-key-value"),
+        poller.VehicleType(1, "bus"),
+    )
+
+    assert len(rows) == 1
+
+
+def test_poll_api_redacts_legacy_key_on_http_and_transport_errors() -> None:
+    legacy_value = "legacy-key-123"
+
+    class HttpErrorResponse:
+        status_code = 503
+        reason = "Service Unavailable"
+
+    class LegacyHttpErrorSession:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.HTTPError("404 Client Error: Not Found")
+
+        def get(self, *_args: object, **_kwargs: object) -> HttpErrorResponse:
+            return HttpErrorResponse()
+
+    with pytest.raises(requests.HTTPError) as http_exc:
+        poller._poll_api(
+            cast("requests.Session", LegacyHttpErrorSession()),
+            replace(_config(), legacy_api_key=legacy_value),
+            poller.VehicleType(1, "bus"),
+        )
+    assert legacy_value not in str(http_exc.value)
+    assert poller.LEGACY_API_URL in str(http_exc.value)
+
+    class LegacyTransportErrorSession:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.HTTPError("404 Client Error: Not Found")
+
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.ConnectionError(f"failed for {poller.LEGACY_API_URL}?apikey={legacy_value}")
+
+    with pytest.raises(requests.RequestException) as transport_exc:
+        poller._poll_api(
+            cast("requests.Session", LegacyTransportErrorSession()),
+            replace(_config(), legacy_api_key=legacy_value),
+            poller.VehicleType(1, "bus"),
+        )
+    assert legacy_value not in str(transport_exc.value)
+    assert transport_exc.value.__cause__ is None
+
+
+def test_poll_api_rejects_legacy_error_envelope() -> None:
+    class LegacyErrorEnvelopeResponse:
+        status_code = 200
+        reason = "OK"
+
+        def json(self) -> dict[str, str]:
+            return {"result": "false", "error": "Błędny apikey lub jego brak"}
+
+    class LegacyErrorEnvelopeSession:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.HTTPError("404 Client Error: Not Found")
+
+        def get(self, *_args: object, **_kwargs: object) -> LegacyErrorEnvelopeResponse:
+            return LegacyErrorEnvelopeResponse()
+
+    with pytest.raises(TypeError, match="expected API payload result to be a list"):
+        poller._poll_api(
+            cast("requests.Session", LegacyErrorEnvelopeSession()),
+            replace(_config(), legacy_api_key="legacy-key-value"),
+            poller.VehicleType(1, "bus"),
+        )
 
 
 def test_assert_polish_egress_uses_configured_proxy() -> None:

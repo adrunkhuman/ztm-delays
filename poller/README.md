@@ -16,6 +16,7 @@ This contacts the live API but does not initialise GCS or upload data. Omit both
 | Setting | Purpose |
 | --- | --- |
 | `ZTM_API_TOKEN` | City API authorization token. |
+| `ZTM_LEGACY_API_KEY` | Optional fallback `apikey` for legacy `api.um.warszawa.pl` (`busestrams_get`) when `dane.um.warszawa.pl` fails; temporary until its 2027-01-14 shutdown. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Mounted service-account key for GCS access. |
 | `GCS_BUCKET`, `GCS_PREFIX` | Destination bucket and prefix; prefix defaults to `raw/gps`. |
 | `POLLER_SPOOL_DIR` | Durable GPS and independent health checkpoint directory; default `/var/lib/ztm-poller-spool`. |

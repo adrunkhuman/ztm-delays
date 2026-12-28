@@ -14,6 +14,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from http import HTTPStatus
 from pathlib import Path
 from socket import gethostname
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 API_URL = "https://dane.um.warszawa.pl/api/action/get_ztm_lokalizacja_pojazdow"
+LEGACY_API_URL = "https://api.um.warszawa.pl/api/action/busestrams_get/"
+LEGACY_API_RESOURCE_ID = "f2e5503e-927d-4ad3-9500-4ab9e55deb59"
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 LOGGER = logging.getLogger(__name__)
 DEFAULT_SPOOL_MAX_BYTES = 100 * 1024 * 1024
@@ -94,6 +97,7 @@ class Config:
     health_max_bytes: int = DEFAULT_MAX_BYTES
     public_status_gcs_path: str = DEFAULT_PUBLIC_STATUS_GCS_PATH
     live_vehicles_gcs_path: str = DEFAULT_LIVE_VEHICLES_GCS_PATH
+    legacy_api_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +260,7 @@ def _load_config(args: Namespace) -> Config:
     flush_lag_seconds = _positive_float_env("FLUSH_LAG_SECONDS", str(max_ping_age_seconds))
     heartbeat_interval_seconds = _positive_float_env("POLLER_HEARTBEAT_INTERVAL_SECONDS", "60")
     api_proxy = os.getenv("ZTM_API_PROXY", "").strip() or None
+    legacy_api_key = os.getenv("ZTM_LEGACY_API_KEY", "").strip() or None
     heartbeat_gcs_path = os.getenv("POLLER_HEARTBEAT_GCS_PATH", "health/poller/latest.json").strip("/")
     public_status_gcs_path = os.getenv("POLLER_PUBLIC_STATUS_GCS_PATH", DEFAULT_PUBLIC_STATUS_GCS_PATH).strip("/")
     live_vehicles_gcs_path = os.getenv("POLLER_LIVE_VEHICLES_GCS_PATH", DEFAULT_LIVE_VEHICLES_GCS_PATH).strip("/")
@@ -296,6 +301,7 @@ def _load_config(args: Namespace) -> Config:
         health_max_bytes=health_max_bytes,
         public_status_gcs_path=public_status_gcs_path,
         live_vehicles_gcs_path=live_vehicles_gcs_path,
+        legacy_api_key=legacy_api_key,
     )
 
 
@@ -520,6 +526,27 @@ def _assert_polish_egress(session: requests.Session, config: Config) -> None:
 
 def _poll_api(session: requests.Session, config: Config, vehicle_type: VehicleType) -> list[GpsRow]:
     proxies = {"http": config.api_proxy, "https": config.api_proxy} if config.api_proxy else None
+    try:
+        payload = _fetch_primary_payload(session, config, vehicle_type, proxies)
+        return _parse_payload(payload, vehicle_type)
+    except (requests.RequestException, json.JSONDecodeError, TypeError, ValueError) as primary_exc:
+        if not config.legacy_api_key:
+            raise
+        LOGGER.warning(
+            "primary API failed vehicle_type=%s error=%s; falling back to legacy API",
+            vehicle_type.name,
+            type(primary_exc).__name__,
+        )
+        payload = _fetch_legacy_payload(session, config, vehicle_type, proxies)
+        return _parse_payload(payload, vehicle_type)
+
+
+def _fetch_primary_payload(
+    session: requests.Session,
+    config: Config,
+    vehicle_type: VehicleType,
+    proxies: dict[str, str] | None,
+) -> object:
     response = session.post(
         API_URL,
         headers={"Authorization": config.api_token},
@@ -528,8 +555,35 @@ def _poll_api(session: requests.Session, config: Config, vehicle_type: VehicleTy
         proxies=proxies,
     )
     response.raise_for_status()
+    return response.json()
 
-    payload: object = response.json()
+
+def _fetch_legacy_payload(
+    session: requests.Session,
+    config: Config,
+    vehicle_type: VehicleType,
+    proxies: dict[str, str] | None,
+) -> object:
+    try:
+        response = session.get(
+            LEGACY_API_URL,
+            params={
+                "resource_id": LEGACY_API_RESOURCE_ID,
+                "apikey": config.legacy_api_key,
+                "type": vehicle_type.id,
+            },
+            timeout=config.api_timeout_seconds,
+            proxies=proxies,
+        )
+    except requests.RequestException as exc:
+        # Omit query parameters so the legacy apikey never reaches exception messages or logs.
+        raise requests.RequestException(f"legacy API {type(exc).__name__} for url: {LEGACY_API_URL}") from None
+    if response.status_code >= HTTPStatus.BAD_REQUEST:
+        raise requests.HTTPError(f"{response.status_code} {response.reason} for url: {LEGACY_API_URL}")
+    return response.json()
+
+
+def _parse_payload(payload: object, vehicle_type: VehicleType) -> list[GpsRow]:
     records = _extract_records(payload)
     if not records:
         LOGGER.warning("API returned no records vehicle_type=%s", vehicle_type.name)
