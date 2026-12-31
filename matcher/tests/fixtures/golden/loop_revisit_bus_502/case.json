@@ -1,0 +1,13 @@
+{
+  "name": "loop_revisit_bus_502",
+  "description": "Scheduled origin terminal loop revisit at Metro Politechnika (#259) with technical legs (#267)",
+  "source_gtfs_snapshot": "2026-12-21T01:00:00Z_340b5d0cd1fa",
+  "snapshot_id": "2026-12-21T01:00:00Z_53a4f423d530",
+  "service_date": "2026-12-22",
+  "processing_date": "2026-12-22",
+  "include_prior_gps": false,
+  "mode": "bus",
+  "line": "502",
+  "brigade": "9",
+  "block_id": "2026-12-22:963401"
+}
