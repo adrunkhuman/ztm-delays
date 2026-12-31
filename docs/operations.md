@@ -227,6 +227,22 @@ The reader requires schema version `1` and complete metadata. Invalid data leave
 
 Set `AIRFLOW_FAILURE_WEBHOOK_URL` for failure callbacks. Inspect task logs, matcher metrics, export validation reports, disk capacity, and poller heartbeat freshness. Exported poller status is a snapshot, not live monitoring. Enable `LOG_BIGQUERY_DBT_JOB_COSTS` for nightly query-cost summaries; attribution is best-effort, not billing enforcement.
 
+### Frontend `/health` and off-VPS uptime check
+
+`GET /health` is a lightweight, read-only serving check that opens `ZTM_DUCKDB_PATH`, reads `export_metadata.exported_at`, and verifies the archive export is within the configured freshness threshold. Every response sets `Cache-Control: no-store`. It is archive-only: a missing or stale live poller heartbeat never degrades `/health` (live feed health stays on `/status` and `poller_health`).
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| `200` | `{"status":"ok","exported_at":"YYYY-MM-DDTHH:MM:SSZ"}` | Serving DuckDB opened cleanly and `exported_at` is within threshold. |
+| `503` | `{"status":"unhealthy","reason":"database_unavailable"}` | Serving DuckDB could not be opened or `export_metadata` could not be read. |
+| `503` | `{"status":"unhealthy","reason":"missing_export_metadata"}` | `export_metadata` has no row or an empty `exported_at`. |
+| `503` | `{"status":"unhealthy","reason":"invalid_export_metadata"}` | `exported_at` could not be parsed as an ISO-8601 timestamp. |
+| `503` | `{"status":"unhealthy","reason":"stale_export"}` | `exported_at` is older than `ZTM_HEALTH_MAX_STALE_HOURS`. |
+
+Set `ZTM_HEALTH_MAX_STALE_HOURS` (default `48`, positive finite number) on the frontend container to tune the freshness window. The 48-hour default absorbs late nightly runs or historical serving refreshes without false downtime alerts.
+
+Airflow and poller webhooks run on the VPS or inside pipeline jobs, so a full VPS, reverse proxy, or Waitress outage will not trigger them. Deploy the off-VPS Cloudflare Worker template in [ops/uptime-worker/](../ops/uptime-worker/README.md) with a 5-minute Cron Trigger pointed at the public `/health` URL and `WEBHOOK_URL` set as a Worker secret to alert on timeouts, transport failures, or non-200 responses.
+
 Transient matcher tables and intermediate markers default to three-day retention; published markers last 30 days. Stable matcher-input partitions are not transient. Once diagnostics expire, recovery starts from raw inputs and the pinned snapshot.
 
 Successful exports clean temporary GCS objects and inactive local generations after the retention interval, three days by default. Never apply a short lifecycle rule to the entire serving staging prefix: `partition_cache` retains active historical data. Remove failed local build files only after confirming no export is running; do not remove the active catalog or referenced generations.

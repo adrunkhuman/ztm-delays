@@ -4,12 +4,14 @@ import json
 import math
 import os
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from hashlib import sha256
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pytz
 from flask import (
     Flask,
@@ -44,6 +46,7 @@ PLANNER_ARGS = (
 )  # fmt: skip
 PLANNER_LANG_COOKIE = "planner_lang"
 PLANNER_LANG_COOKIE_SECONDS = 365 * 86_400
+DEFAULT_HEALTH_MAX_STALE_HOURS = 48.0
 
 
 def create_app() -> Flask:  # noqa: C901
@@ -69,18 +72,12 @@ def create_app() -> Flask:  # noqa: C901
         os.environ.get("ZTM_PLANNER_PATH", db_path.parent / "planner" / "planner.duckdb")
     )
     app.config["ZTM_GEOCODING_DB"] = Path(path) if (path := os.environ.get("ZTM_GEOCODING_DB")) else None
-    app.add_template_filter(planner.clock, "clock")
+    app.config["ZTM_HEALTH_MAX_STALE_HOURS"] = _parse_health_max_stale_hours(
+        os.environ.get("ZTM_HEALTH_MAX_STALE_HOURS")
+    )
+    _register_template_filters(app)
     app.teardown_appcontext(db.close_request_connections)
     _add_planner_routes(app)
-
-    app.add_template_filter(_format_delay, "delay")
-    app.add_template_filter(_format_integer, "integer")
-    app.add_template_filter(_format_percent, "percent")
-    app.add_template_filter(_format_time, "time")
-    app.add_template_filter(_format_utc_timestamp, "utc_timestamp")
-    app.add_template_filter(_delay_class, "delay_class")
-    app.add_template_filter(_percent_class, "percent_class")
-    app.add_template_filter(lambda value: json.dumps(value, separators=(",", ":")), "to_json")
 
     @app.context_processor
     def inject_globals() -> dict[str, Any]:
@@ -223,9 +220,86 @@ def create_app() -> Flask:  # noqa: C901
             abort(404)
         return send_from_directory(current_app.config["ZTM_MAPS_DIR"] / month, name, max_age=3600)
 
+    _add_health_route(app)
     _add_status_routes(app)
 
     return app
+
+
+def _register_template_filters(app: Flask) -> None:
+    app.add_template_filter(planner.clock, "clock")
+    app.add_template_filter(_format_delay, "delay")
+    app.add_template_filter(_format_integer, "integer")
+    app.add_template_filter(_format_percent, "percent")
+    app.add_template_filter(_format_time, "time")
+    app.add_template_filter(_format_utc_timestamp, "utc_timestamp")
+    app.add_template_filter(_delay_class, "delay_class")
+    app.add_template_filter(_percent_class, "percent_class")
+    app.add_template_filter(lambda value: json.dumps(value, separators=(",", ":")), "to_json")
+
+
+def _add_health_route(app: Flask) -> None:
+    @app.get("/health")
+    def health() -> Response:
+        """Archive-only serving health check for uptime monitors."""
+        db_path: Path = current_app.config["ZTM_DUCKDB_PATH"]
+        max_stale_hours: float = current_app.config["ZTM_HEALTH_MAX_STALE_HOURS"]
+        try:
+            metadata = queries.get_export_metadata(db_path)
+        except (duckdb.Error, OSError):
+            current_app.logger.warning("Health check failed: database_unavailable")
+            return _health_response(
+                {"status": "unhealthy", "reason": "database_unavailable"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+        raw_exported_at = metadata.get("exported_at")
+        if raw_exported_at is None or (isinstance(raw_exported_at, str) and not raw_exported_at.strip()):
+            return _health_response(
+                {"status": "unhealthy", "reason": "missing_export_metadata"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+        exported_at = _parse_utc_timestamp(raw_exported_at)
+        if exported_at is None:
+            return _health_response(
+                {"status": "unhealthy", "reason": "invalid_export_metadata"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+        if datetime.now(UTC) - exported_at > timedelta(hours=max_stale_hours):
+            return _health_response(
+                {"status": "unhealthy", "reason": "stale_export"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+
+        return _health_response(
+            {"status": "ok", "exported_at": exported_at.isoformat().replace("+00:00", "Z")},
+            HTTPStatus.OK,
+        )
+
+
+def _health_response(payload: dict[str, str], status: HTTPStatus) -> Response:
+    response = Response(
+        json.dumps(payload, separators=(",", ":")),
+        status=status,
+        mimetype="application/json",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _parse_health_max_stale_hours(raw: str | None) -> float:
+    """Parse ZTM_HEALTH_MAX_STALE_HOURS as a positive finite float, defaulting to 48 hours."""
+    if raw is None or not raw.strip():
+        return DEFAULT_HEALTH_MAX_STALE_HOURS
+    try:
+        hours = float(raw)
+    except ValueError as exc:
+        raise ValueError("ZTM_HEALTH_MAX_STALE_HOURS must be a positive number") from exc
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("ZTM_HEALTH_MAX_STALE_HOURS must be a positive number")
+    return hours
 
 
 def _add_status_routes(app: Flask) -> None:
@@ -462,17 +536,28 @@ def _map_popup_row(id_: int, segment: dict[str, Any], prefix: str, mode: str) ->
     }
 
 
-def _format_utc_timestamp(value: object) -> str:
-    """Format export timestamps; naive warehouse timestamps are UTC."""
-    if not value:
-        return "unknown"
-    try:
-        timestamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
-    except ValueError:
-        return "unknown"
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    """Parse export timestamps into UTC; naive warehouse timestamps are UTC."""
+    if isinstance(value, datetime):
+        timestamp = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            timestamp = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)
-    return timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return timestamp.astimezone(UTC)
+
+
+def _format_utc_timestamp(value: object) -> str:
+    """Format export timestamps; naive warehouse timestamps are UTC."""
+    timestamp = _parse_utc_timestamp(value)
+    if timestamp is None:
+        return "unknown"
+    return timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def _format_delay(value: float | None) -> str:

@@ -1,8 +1,10 @@
 """Create a tiny serving fixture and check the image's default HTTP server."""
 
+import json
 import shutil
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -14,6 +16,7 @@ DB_PATH = Path("/app/serving/ztm.duckdb")
 
 def create_fixture() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    exported_at = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     with duckdb.connect(str(DB_PATH)) as connection:
         connection.execute(
             """
@@ -21,10 +24,14 @@ def create_fixture() -> None:
                 'image-smoke' as export_id,
                 'alpha-1' as export_version,
                 'current_pipeline_provisional' as source_mode,
-                timestamp '2026-07-14 03:12:00' as exported_at,
+                ?::timestamp as exported_at,
                 1::ubigint as source_row_count,
-                100::ubigint as duckdb_file_size_bytes;
-
+                100::ubigint as duckdb_file_size_bytes
+            """,
+            [exported_at],
+        )
+        connection.execute(
+            """
             create table mart_pipeline_status as select
                 date '2026-07-13' as service_date,
                 'bus' as mode,
@@ -86,11 +93,18 @@ def check_server() -> None:
     deadline = time.monotonic() + 15
     while True:
         try:
+            with urlopen("http://127.0.0.1:5000/health", timeout=1) as response:  # noqa: S310
+                health = json.loads(response.read())
+                assert response.status == 200
+                assert response.headers.get("Cache-Control") == "no-store"
+                assert health["status"] == "ok"
+                exported_at = datetime.fromisoformat(health["exported_at"])
+            expected_timestamp = exported_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC").encode("ascii")
             with urlopen("http://127.0.0.1:5000/status", timeout=1) as response:  # noqa: S310
                 body = response.read()
                 assert response.status == 200
                 assert b"service-minute coverage" in body
-                assert b"2026-07-14 03:12:00 UTC" in body
+                assert expected_timestamp in body
             with urlopen("http://127.0.0.1:5000/static/site.css", timeout=1) as response:  # noqa: S310
                 assert response.status == 200
                 assert response.read()
