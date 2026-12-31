@@ -60,6 +60,38 @@ MAX_INCIDENTS: Final = 200
 MIN_SHARE_MINUTES: Final = 5
 EMPTY_SHARE: Final = 0.05
 INCIDENT_REASONS: Final = ("api_failures", "no_accepted", "low_fleet")
+ERROR_SIDES: Final = frozenset({"local", "upstream", "contract", "ambiguous", "unknown"})
+ERROR_CATEGORIES: Final = frozenset(
+    {
+        "proxy_error",
+        "egress_error",
+        "upstream_unreachable",
+        "upstream_maintenance",
+        "upstream_http_5xx",
+        "upstream_partial",
+        "auth_error",
+        "endpoint_not_found",
+        "blocked_or_rate_limited",
+        "unknown",
+    }
+)
+CATEGORY_COPY: Final[dict[str, tuple[str, str]]] = {
+    "upstream_maintenance": ("Warsaw API maintenance", "upstream · city portal reports maintenance"),
+    "upstream_http_5xx": ("Warsaw API server error", "upstream · city API returning 5xx errors"),
+    "upstream_unreachable": ("Warsaw API unreachable", "upstream · city API unreachable from Polish egress"),
+    "upstream_partial": ("Warsaw API partial outage", "upstream · other mode still answering"),
+    "proxy_error": ("collector proxy error", "collector · local SOCKS proxy not answering"),
+    "egress_error": ("collector egress error", "collector · Polish egress route unavailable"),
+    "auth_error": ("collector auth error", "collector · API token rejected"),
+    "endpoint_not_found": ("API endpoint changed", "contract · endpoint returned 404"),
+    "blocked_or_rate_limited": ("API blocked or rate-limited", "ambiguous · HTTP 403/429 over Polish egress"),
+}
+SIDE_FALLBACK_COPY: Final[dict[str, tuple[str, str]]] = {
+    "local": ("collector error", "collector · poll failing on collector side"),
+    "upstream": ("Warsaw API error", "upstream · poll failing on Warsaw side"),
+    "contract": ("API contract error", "contract · unexpected API response"),
+    "ambiguous": ("API not answering", "ambiguous · could be upstream or collector"),
+}
 # Chart geometry in SVG units; the figure scales to its container.
 CHART_W, CHART_H, CHART_LEFT, CHART_RIGHT, CHART_TOP, CHART_BOTTOM = 960, 210, 44, 8, 10, 24
 NO_SHARE_REASON: Final = "below half of usual {noun} fleet"
@@ -175,6 +207,10 @@ def _timestamp(value: object) -> datetime | None:
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
+def _enum(value: object, allowed: frozenset[str]) -> str | None:
+    return value if isinstance(value, str) and value in allowed else None
+
+
 def parse_live(payload: object) -> dict[str, Any] | None:
     """Validate `live.json`; return None for any shape the page cannot trust."""
     data = _obj(payload)
@@ -191,6 +227,8 @@ def parse_live(payload: object) -> dict[str, Any] | None:
             "consecutive_failures": int(failures) if failures is not None else 0,
             "fresh_vehicles": _count(row.get("fresh_vehicles")),
             "fresh_lines": _count(row.get("fresh_lines")),
+            "error_side": _enum(row.get("error_side"), ERROR_SIDES),
+            "error_category": _enum(row.get("error_category"), ERROR_CATEGORIES),
         }
     return {"updated_at": updated_at, "modes": parsed}
 
@@ -304,14 +342,31 @@ def usual_now(history: dict[str, Any] | None, mode: str, now: datetime) -> tuple
     return (usual, low, high) if usual is not None and low is not None and high is not None else None
 
 
-def mode_state(
-    *, silent: bool, failures: int, fresh: float | None, usual: float | None, rules: dict[str, float]
+def failure_attribution(error_side: str | None, error_category: str | None) -> tuple[str, str | None]:
+    """Return (mode state label, plain-language attribution note) for a failing mode."""
+    if error_category in CATEGORY_COPY:
+        return CATEGORY_COPY[error_category]
+    if error_side in SIDE_FALLBACK_COPY:
+        return SIDE_FALLBACK_COPY[error_side]
+    return ("API not answering", None)
+
+
+def mode_state(  # noqa: PLR0913 - keyword-only live inputs stay flat and explicit
+    *,
+    silent: bool,
+    failures: int,
+    fresh: float | None,
+    usual: float | None,
+    rules: dict[str, float],
+    error_side: str | None = None,
+    error_category: str | None = None,
 ) -> tuple[str, str]:
     """Return (state label, tone) for one mode; tone is "problem", "quiet" or empty."""
     if silent:
         state = ("poller silent", "problem")
     elif failures >= FAILING_AFTER:
-        state = ("API not answering", "problem")
+        label, _ = failure_attribution(error_side, error_category)
+        state = (label, "problem")
     elif usual is None:
         state = ("answering", "")
     elif usual < rules["minimum_fleet"]:
@@ -346,9 +401,22 @@ def build_live(live: dict[str, Any] | None, history: dict[str, Any] | None, now:
         row = (live or {}).get("modes", {}).get(mode, {})
         fresh = row.get("fresh_vehicles")
         failures = row.get("consecutive_failures", 0)
+        error_side = row.get("error_side") if not silent and failures >= FAILING_AFTER else None
+        error_category = row.get("error_category") if not silent and failures >= FAILING_AFTER else None
         baseline = usual_now(history, mode, now)
         usual, low, high = baseline or (None, None, None)
-        state, tone = mode_state(silent=silent, failures=failures, fresh=fresh, usual=usual, rules=rules)
+        state, tone = mode_state(
+            silent=silent,
+            failures=failures,
+            fresh=fresh,
+            usual=usual,
+            rules=rules,
+            error_side=error_side,
+            error_category=error_category,
+        )
+        _, error_detail = (
+            failure_attribution(error_side, error_category) if not silent and failures >= FAILING_AFTER else ("", None)
+        )
         success = row.get("last_success_at")
         modes[mode] = {
             "state": state,
@@ -359,6 +427,9 @@ def build_live(live: dict[str, Any] | None, history: dict[str, Any] | None, now:
             "low": round(low) if low is not None else None,
             "high": round(high) if high is not None else None,
             "failures": failures,
+            "error_side": error_side,
+            "error_category": error_category,
+            "error_detail": error_detail,
             "success_age": max(0, int((now - success).total_seconds())) if success else None,
             "meter": _meter(fresh, *baseline) if baseline else None,
         }

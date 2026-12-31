@@ -33,8 +33,35 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 API_URL = "https://dane.um.warszawa.pl/api/action/get_ztm_lokalizacja_pojazdow"
+UPSTREAM_PORTAL_URL = "https://dane.um.warszawa.pl/"
 LEGACY_API_URL = "https://api.um.warszawa.pl/api/action/busestrams_get/"
 LEGACY_API_RESOURCE_ID = "f2e5503e-927d-4ad3-9500-4ab9e55deb59"
+DEFAULT_LOCAL_PROXY_ADDR = "127.0.0.1:1055"
+TRIANGULATION_FAILURE_THRESHOLD = 3
+TRIANGULATION_COOLDOWN_SECONDS = 300.0
+FAILURE_BODY_INSPECT_BYTES = 8192
+HTTP_SERVER_ERROR_UPPER_BOUND = 600
+MAINTENANCE_HTML_MARKERS = (
+    "niedostępność serwisu",
+    "niedostepnosc serwisu",
+    "prace serwisowe",
+    "przerwa techniczna",
+)
+ERROR_SIDES = frozenset({"local", "upstream", "contract", "ambiguous", "unknown"})
+ERROR_CATEGORIES = frozenset(
+    {
+        "proxy_error",
+        "egress_error",
+        "upstream_unreachable",
+        "upstream_maintenance",
+        "upstream_http_5xx",
+        "upstream_partial",
+        "auth_error",
+        "endpoint_not_found",
+        "blocked_or_rate_limited",
+        "unknown",
+    }
+)
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 LOGGER = logging.getLogger(__name__)
 DEFAULT_SPOOL_MAX_BYTES = 100 * 1024 * 1024
@@ -98,6 +125,49 @@ class Config:
     public_status_gcs_path: str = DEFAULT_PUBLIC_STATUS_GCS_PATH
     live_vehicles_gcs_path: str = DEFAULT_LIVE_VEHICLES_GCS_PATH
     legacy_api_key: str | None = None
+    triangulation_failure_threshold: int = TRIANGULATION_FAILURE_THRESHOLD
+    triangulation_cooldown_seconds: float = TRIANGULATION_COOLDOWN_SECONDS
+
+
+@dataclass(frozen=True)
+class _FailureObservation:
+    """Sanitized Layer 1 failure signal with no raw URLs, headers, or response bodies."""
+
+    kind: str
+    status_code: int | None = None
+    is_json: bool = False
+
+
+@dataclass(frozen=True)
+class _TriangulationProbe:
+    """Cached outcome of a rate-limited Layer 2 egress and upstream-portal probe."""
+
+    egress: str
+    portal: str | None = None
+
+
+@dataclass
+class TriangulationState:
+    """Rate-limit state shared across vehicle types for Layer 2 triangulation probes."""
+
+    last_probe_monotonic: float | None = None
+    last_probe: _TriangulationProbe | None = None
+
+
+class _ObservedHTTPError(requests.HTTPError):
+    """HTTPError carrying only a sanitized failure observation, never raw URLs or bodies."""
+
+    def __init__(self, message: str, observation: _FailureObservation) -> None:
+        super().__init__(message)
+        self.failure_observation = observation
+
+
+class _ObservedJSONDecodeError(json.JSONDecodeError):
+    """JSONDecodeError carrying a sanitized failure observation from the HTTP response."""
+
+    def __init__(self, exc: json.JSONDecodeError, observation: _FailureObservation) -> None:
+        super().__init__(exc.msg, exc.doc, exc.pos)
+        self.failure_observation = observation
 
 
 @dataclass(frozen=True)
@@ -124,6 +194,9 @@ class PollResult:
     accepted_vehicle_count: int = 0
     accepted_line_count: int = 0
     rows: tuple[GpsRow, ...] = ()
+    error_side: str | None = None
+    error_category: str | None = None
+    failure_observation: _FailureObservation | None = None
 
 
 @dataclass
@@ -138,6 +211,9 @@ class PollState:
     last_dropped_future_rows: int = 0
     consecutive_failures: int = 0
     last_error_type: str | None = None
+    last_error_side: str | None = None
+    last_error_category: str | None = None
+    last_failure_observation: _FailureObservation | None = field(default=None, repr=False)
     last_parsed_rows: int = 0
     last_accepted_vehicle_count: int = 0
     last_accepted_line_count: int = 0
@@ -170,6 +246,7 @@ class RuntimeState:
     last_partial_flush: float = 0.0
     last_heartbeat: float = 0.0
     health: HealthCounters | None = None
+    triangulation: TriangulationState = field(default_factory=TriangulationState)
 
 
 def main() -> int:
@@ -392,15 +469,15 @@ def _poll_vehicle_type(
             accepted_line_count=len({row["Lines"] for row in rows}),
             rows=tuple(rows),
         )
-    except requests.RequestException:
-        LOGGER.exception("API request failed vehicle_type=%s", vehicle_type.name)
-        return PollResult(vehicle_type.name, attempted_at, succeeded=False, error_type="request_error")
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         LOGGER.exception("API returned malformed JSON vehicle_type=%s", vehicle_type.name)
-        return PollResult(vehicle_type.name, attempted_at, succeeded=False, error_type="malformed_json")
-    except (TypeError, ValueError):
+        return _failed_poll_result(vehicle_type.name, attempted_at, "malformed_json", exc, config.api_proxy)
+    except requests.RequestException as exc:
+        LOGGER.exception("API request failed vehicle_type=%s", vehicle_type.name)
+        return _failed_poll_result(vehicle_type.name, attempted_at, "request_error", exc, config.api_proxy)
+    except (TypeError, ValueError) as exc:
         LOGGER.exception("API returned invalid payload vehicle_type=%s", vehicle_type.name)
-        return PollResult(vehicle_type.name, attempted_at, succeeded=False, error_type="invalid_payload")
+        return _failed_poll_result(vehicle_type.name, attempted_at, "invalid_payload", exc, config.api_proxy)
 
 
 def _poll_vehicle_types(
@@ -429,6 +506,7 @@ def _run_poll_loop(runtime: RuntimeState) -> None:
     while not runtime.stop_requested():
         loop_started = time.monotonic()
         _poll_vehicle_types(runtime.session, config, runtime.buffers, runtime.poll_states, runtime.health)
+        _maybe_triangulate(runtime.session, config, runtime.poll_states, runtime.triangulation)
         if config.no_upload:
             buffered_rows = sum(
                 len(rows) for vehicle_buffers in runtime.buffers.values() for rows in vehicle_buffers.values()
@@ -497,13 +575,31 @@ def _update_poll_state(state: PollState, result: PollResult) -> None:
         state.last_rows = result.rows
         state.consecutive_failures = 0
         state.last_error_type = None
+        state.last_error_side = None
+        state.last_error_category = None
+        state.last_failure_observation = None
         return
     state.consecutive_failures += 1
     state.last_error_type = result.error_type
+    state.last_error_side = _sanitize_error_side(result.error_side)
+    state.last_error_category = _sanitize_error_category(result.error_category)
+    state.last_failure_observation = result.failure_observation
+
+
+def _api_proxies(config: Config) -> dict[str, str] | None:
+    return {"http": config.api_proxy, "https": config.api_proxy} if config.api_proxy else None
+
+
+def _extract_egress_country(payload: object) -> str | None:
+    match payload:
+        case {"country": str(country_value)}:
+            return country_value.strip().upper()
+        case _:
+            return None
 
 
 def _assert_polish_egress(session: requests.Session, config: Config) -> None:
-    proxies = {"http": config.api_proxy, "https": config.api_proxy} if config.api_proxy else None
+    proxies = _api_proxies(config)
     try:
         response = session.get(config.egress_check_url, timeout=config.api_timeout_seconds, proxies=proxies)
         response.raise_for_status()
@@ -511,21 +607,342 @@ def _assert_polish_egress(session: requests.Session, config: Config) -> None:
     except (requests.RequestException, json.JSONDecodeError) as exc:
         raise RuntimeError("failed to verify Polish egress before polling") from exc
 
-    match payload:
-        case {"country": str(country_value)}:
-            pass
-        case _:
-            raise RuntimeError("egress check returned invalid payload")
-
-    country = country_value.strip().upper()
+    country = _extract_egress_country(payload)
+    if country is None:
+        raise RuntimeError("egress check returned invalid payload")
     if country != "PL":
         raise RuntimeError(f"poller egress country is {country or 'unknown'}, expected PL")
 
     LOGGER.info("verified Polish egress hostname=%s country=%s", urlsplit(config.egress_check_url).hostname, country)
 
 
+def _sanitize_error_side(value: str | None) -> str:
+    return value if value in ERROR_SIDES else "unknown"
+
+
+def _sanitize_error_category(value: str | None) -> str:
+    return value if value in ERROR_CATEGORIES else "unknown"
+
+
+def _failed_poll_result(
+    vehicle_type_name: str,
+    attempted_at: datetime,
+    error_type: str,
+    exc: BaseException,
+    api_proxy: str | None,
+) -> PollResult:
+    observation = _observe_exception(exc, error_type, api_proxy)
+    side, category = _classify_failure(observation, probe=None)
+    return PollResult(
+        vehicle_type_name=vehicle_type_name,
+        attempted_at=attempted_at,
+        succeeded=False,
+        error_type=error_type,
+        error_side=side,
+        error_category=category,
+        failure_observation=observation,
+    )
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    found: list[BaseException] = []
+    stack: list[BaseException] = [exc]
+    visited: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        found.append(current)
+        stack.extend(
+            linked
+            for linked in (current.__cause__, current.__context__, getattr(current, "reason", None), *current.args)
+            if isinstance(linked, BaseException)
+        )
+    return found
+
+
+def _proxy_target_markers(api_proxy: str | None) -> tuple[str, ...]:
+    markers = [DEFAULT_LOCAL_PROXY_ADDR]
+    if api_proxy:
+        parsed = urlsplit(api_proxy)
+        if parsed.hostname and parsed.port:
+            markers.append(f"{parsed.hostname}:{parsed.port}")
+            markers.append(f"'{parsed.hostname}', {parsed.port}")
+    return tuple(dict.fromkeys(markers))
+
+
+def _is_proxy_error(exc: BaseException, api_proxy: str | None) -> bool:
+    chain = _iter_exception_chain(exc)
+    for err in chain:
+        if isinstance(err, requests.exceptions.ProxyError):
+            return True
+        name = type(err).__name__.lower()
+        if ("proxy" in name and "error" in name) or "socks" in name:
+            return True
+    if not isinstance(exc, requests.ConnectionError):
+        return False
+    markers = _proxy_target_markers(api_proxy)
+    return any(marker in str(err) for err in chain for marker in markers)
+
+
+def _response_content_type(response: object) -> str:
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return ""
+    value = headers.get("Content-Type") or headers.get("content-type") or ""
+    return str(value).lower()
+
+
+def _response_text_snippet(response: object) -> str:
+    text = getattr(response, "text", None)
+    if isinstance(text, str):
+        return text[:FAILURE_BODY_INSPECT_BYTES]
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return bytes(content[:FAILURE_BODY_INSPECT_BYTES]).decode("utf-8", errors="replace")
+    return ""
+
+
+def _is_maintenance_html(response: object) -> bool:
+    snippet = _response_text_snippet(response).lower()
+    if not snippet:
+        return False
+    content_type = _response_content_type(response)
+    looks_html = "html" in content_type or any(tag in snippet for tag in ("<!doctype", "<html", "<title"))
+    return looks_html and any(marker in snippet for marker in MAINTENANCE_HTML_MARKERS)
+
+
+def _is_json_response(response: object) -> bool:
+    if "json" in _response_content_type(response):
+        return True
+    snippet = _response_text_snippet(response).strip()
+    if not snippet or snippet[0] not in "{[":
+        return False
+    try:
+        json.loads(snippet)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
+def _response_status_code(response: object) -> int | None:
+    status_code = getattr(response, "status_code", None)
+    return status_code if isinstance(status_code, int) and not isinstance(status_code, bool) else None
+
+
+def _observe_http_response(response: object) -> _FailureObservation:
+    status_code = _response_status_code(response)
+    if _is_maintenance_html(response):
+        return _FailureObservation(kind="maintenance_html", status_code=status_code)
+    if status_code is not None:
+        return _FailureObservation(kind="http_error", status_code=status_code, is_json=_is_json_response(response))
+    return _FailureObservation(kind="unknown")
+
+
+def _observe_non_json_response(response: object) -> _FailureObservation | None:
+    if _is_maintenance_html(response):
+        return _FailureObservation(kind="maintenance_html", status_code=_response_status_code(response))
+    return None
+
+
+def _observe_exception(exc: BaseException, error_type: str, api_proxy: str | None) -> _FailureObservation:
+    attached = getattr(exc, "failure_observation", None)
+    if isinstance(attached, _FailureObservation):
+        return attached
+    if _is_proxy_error(exc, api_proxy):
+        return _FailureObservation(kind="proxy_error")
+    if isinstance(exc, requests.HTTPError):
+        response = getattr(exc, "response", None)
+        return _observe_http_response(response) if response is not None else _FailureObservation(kind="unknown")
+    if isinstance(exc, requests.RequestException):
+        return _FailureObservation(kind="network_error")
+    kind = error_type if error_type in {"malformed_json", "invalid_payload"} else "unknown"
+    return _FailureObservation(kind=kind)
+
+
+def _is_http_5xx(status_code: int | None) -> bool:
+    return status_code is not None and HTTPStatus.INTERNAL_SERVER_ERROR <= status_code < HTTP_SERVER_ERROR_UPPER_BOUND
+
+
+def _needs_triangulation(observation: _FailureObservation | None) -> bool:
+    if observation is None:
+        return True
+    if observation.kind in {"proxy_error", "maintenance_html"}:
+        return False
+    return not (observation.kind == "http_error" and _is_http_5xx(observation.status_code))
+
+
+def _classify_from_probe(probe: _TriangulationProbe) -> tuple[str, str] | None:
+    if probe.egress == "proxy_error" or probe.portal == "proxy_error":
+        return "local", "proxy_error"
+    if probe.egress == "egress_error":
+        return "local", "egress_error"
+    if probe.portal == "maintenance":
+        return "upstream", "upstream_maintenance"
+    if probe.portal == "http_5xx":
+        return "upstream", "upstream_http_5xx"
+    return None
+
+
+def _classify_http_status(observation: _FailureObservation, probe: _TriangulationProbe | None) -> tuple[str, str]:
+    portal = probe.portal if probe is not None else None
+    if observation.status_code == HTTPStatus.UNAUTHORIZED:
+        return ("upstream", "upstream_unreachable") if portal == "unreachable" else ("local", "auth_error")
+    if observation.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS}:
+        return (
+            ("upstream", "upstream_unreachable")
+            if portal == "unreachable"
+            else ("ambiguous", "blocked_or_rate_limited")
+        )
+    if observation.status_code == HTTPStatus.NOT_FOUND:
+        if observation.is_json or portal == "ok":
+            return "contract", "endpoint_not_found"
+        if portal == "unreachable":
+            return "upstream", "upstream_unreachable"
+    return "unknown", "unknown"
+
+
+def _classify_direct_observation(observation: _FailureObservation | None) -> tuple[str, str] | None:
+    if observation is None:
+        return None
+    if observation.kind == "proxy_error":
+        return "local", "proxy_error"
+    if observation.kind == "maintenance_html":
+        return "upstream", "upstream_maintenance"
+    if observation.kind == "http_error" and _is_http_5xx(observation.status_code):
+        return "upstream", "upstream_http_5xx"
+    return None
+
+
+def _classify_failure(
+    observation: _FailureObservation | None,
+    probe: _TriangulationProbe | None,
+) -> tuple[str, str]:
+    if (direct := _classify_direct_observation(observation)) is not None:
+        return direct
+    if probe is not None and (probe_result := _classify_from_probe(probe)) is not None:
+        return probe_result
+    if observation is not None and observation.kind == "http_error":
+        return _classify_http_status(observation, probe)
+    portal_unreachable = probe is not None and probe.portal == "unreachable"
+    if observation is not None and observation.kind == "network_error":
+        return (
+            ("upstream", "upstream_unreachable")
+            if (probe is not None and (probe.egress == "ok_pl" or portal_unreachable))
+            else ("unknown", "unknown")
+        )
+    return ("upstream", "upstream_unreachable") if portal_unreachable else ("unknown", "unknown")
+
+
+def _probe_egress(session: requests.Session, config: Config, proxies: dict[str, str] | None) -> str:
+    try:
+        egress_url = _validate_egress_check_url(config.egress_check_url)
+    except RuntimeError:
+        return "skipped"
+    try:
+        response = session.get(egress_url, timeout=config.api_timeout_seconds, proxies=proxies)
+        response.raise_for_status()
+        payload: object = response.json()
+    except requests.RequestException as exc:
+        return "proxy_error" if _is_proxy_error(exc, config.api_proxy) else "egress_error"
+    except json.JSONDecodeError:
+        return "egress_error"
+    return "ok_pl" if _extract_egress_country(payload) == "PL" else "egress_error"
+
+
+def _probe_upstream_portal(session: requests.Session, config: Config, proxies: dict[str, str] | None) -> str:
+    try:
+        response = session.get(UPSTREAM_PORTAL_URL, timeout=config.api_timeout_seconds, proxies=proxies)
+    except requests.RequestException as exc:
+        return "proxy_error" if _is_proxy_error(exc, config.api_proxy) else "unreachable"
+    if _is_maintenance_html(response):
+        return "maintenance"
+    status_code = _response_status_code(response)
+    if _is_http_5xx(status_code):
+        return "http_5xx"
+    if status_code is not None and HTTPStatus.OK <= status_code < HTTPStatus.BAD_REQUEST:
+        return "ok"
+    return "other"
+
+
+def _run_triangulation_probe(session: requests.Session, config: Config) -> _TriangulationProbe:
+    proxies = _api_proxies(config)
+    egress = _probe_egress(session, config, proxies)
+    if egress in {"proxy_error", "egress_error"}:
+        LOGGER.warning("triangulation probe finished egress=%s portal=skipped", egress)
+        return _TriangulationProbe(egress=egress)
+    portal = _probe_upstream_portal(session, config, proxies)
+    LOGGER.warning("triangulation probe finished egress=%s portal=%s", egress, portal)
+    return _TriangulationProbe(egress=egress, portal=portal)
+
+
+def _has_healthy_mode(poll_states: dict[str, PollState], *, exclude: str | None = None) -> bool:
+    return any(
+        state.vehicle_type_name != exclude and state.last_success_at is not None and state.consecutive_failures == 0
+        for state in poll_states.values()
+    )
+
+
+def _maybe_triangulate(
+    session: requests.Session,
+    config: Config,
+    poll_states: dict[str, PollState],
+    triangulation: TriangulationState,
+) -> None:
+    failing = [state for state in poll_states.values() if state.consecutive_failures > 0]
+    if not failing:
+        triangulation.last_probe = None
+        return
+    if _has_healthy_mode(poll_states):
+        return
+    if max(state.consecutive_failures for state in failing) < config.triangulation_failure_threshold:
+        return
+    if not any(_needs_triangulation(state.last_failure_observation) for state in failing):
+        return
+
+    now = time.monotonic()
+    cooldown_elapsed = (
+        triangulation.last_probe_monotonic is None
+        or now - triangulation.last_probe_monotonic >= config.triangulation_cooldown_seconds
+    )
+    if cooldown_elapsed:
+        triangulation.last_probe = _run_triangulation_probe(session, config)
+        triangulation.last_probe_monotonic = now
+
+    if triangulation.last_probe is not None:
+        for state in failing:
+            side, category = _classify_failure(state.last_failure_observation, triangulation.last_probe)
+            state.last_error_side = side
+            state.last_error_category = category
+
+
+def _mode_error_attribution(state: PollState, poll_states: dict[str, PollState]) -> tuple[str | None, str | None]:
+    if state.consecutive_failures <= 0:
+        return None, None
+    side = _sanitize_error_side(state.last_error_side)
+    category = _sanitize_error_category(state.last_error_category)
+    if _has_healthy_mode(poll_states, exclude=state.vehicle_type_name) and category not in {
+        "proxy_error",
+        "upstream_maintenance",
+    }:
+        return "upstream", "upstream_partial"
+    return side, category
+
+
+def _redact_legacy_request_error(exc: requests.RequestException, api_proxy: str | None) -> requests.RequestException:
+    message = f"legacy API {type(exc).__name__} for url: {LEGACY_API_URL}"
+    if _is_proxy_error(exc, api_proxy):
+        return requests.exceptions.ProxyError(message)
+    if isinstance(exc, requests.Timeout):
+        return requests.Timeout(message)
+    if isinstance(exc, requests.ConnectionError):
+        return requests.ConnectionError(message)
+    return requests.RequestException(message)
+
+
 def _poll_api(session: requests.Session, config: Config, vehicle_type: VehicleType) -> list[GpsRow]:
-    proxies = {"http": config.api_proxy, "https": config.api_proxy} if config.api_proxy else None
+    proxies = _api_proxies(config)
     try:
         payload = _fetch_primary_payload(session, config, vehicle_type, proxies)
         return _parse_payload(payload, vehicle_type)
@@ -555,7 +972,13 @@ def _fetch_primary_payload(
         proxies=proxies,
     )
     response.raise_for_status()
-    return response.json()
+    try:
+        return response.json()
+    except json.JSONDecodeError as exc:
+        observation = _observe_non_json_response(response)
+        if observation is not None:
+            raise _ObservedJSONDecodeError(exc, observation) from exc
+        raise
 
 
 def _fetch_legacy_payload(
@@ -577,10 +1000,17 @@ def _fetch_legacy_payload(
         )
     except requests.RequestException as exc:
         # Omit query parameters so the legacy apikey never reaches exception messages or logs.
-        raise requests.RequestException(f"legacy API {type(exc).__name__} for url: {LEGACY_API_URL}") from None
+        raise _redact_legacy_request_error(exc, config.api_proxy) from None
     if response.status_code >= HTTPStatus.BAD_REQUEST:
-        raise requests.HTTPError(f"{response.status_code} {response.reason} for url: {LEGACY_API_URL}")
-    return response.json()
+        observation = _observe_http_response(response)
+        raise _ObservedHTTPError(f"{response.status_code} {response.reason} for url: {LEGACY_API_URL}", observation)
+    try:
+        return response.json()
+    except json.JSONDecodeError as exc:
+        observation = _observe_non_json_response(response)
+        if observation is not None:
+            raise _ObservedJSONDecodeError(exc, observation) from None
+        raise
 
 
 def _parse_payload(payload: object, vehicle_type: VehicleType) -> list[GpsRow]:
@@ -1055,22 +1485,25 @@ def _public_status_payload(
     config: Config, poll_states: dict[str, PollState], updated_at: datetime
 ) -> dict[str, object]:
     """Build the public heartbeat from an explicit allowlist; never copy the private heartbeat wholesale."""
+    vehicle_types: dict[str, dict[str, object]] = {}
+    for name, state in sorted(poll_states.items()):
+        error_side, error_category = _mode_error_attribution(state, poll_states)
+        vehicle_types[name] = {
+            "last_attempt_at": _isoformat_utc(state.last_attempt_at),
+            "last_success_at": _isoformat_utc(state.last_success_at),
+            "consecutive_failures": state.consecutive_failures,
+            # Counts describe the last successful poll, so they are unknown until one succeeds.
+            "fresh_vehicles": state.last_accepted_vehicle_count if state.last_success_at else None,
+            "fresh_lines": state.last_accepted_line_count if state.last_success_at else None,
+            "error_side": error_side,
+            "error_category": error_category,
+        }
     return {
         "version": 1,
         "updated_at": _isoformat_utc(updated_at),
         "poll_interval_seconds": config.poll_interval_seconds,
         "heartbeat_interval_seconds": config.heartbeat_interval_seconds,
-        "vehicle_types": {
-            name: {
-                "last_attempt_at": _isoformat_utc(state.last_attempt_at),
-                "last_success_at": _isoformat_utc(state.last_success_at),
-                "consecutive_failures": state.consecutive_failures,
-                # Counts describe the last successful poll, so they are unknown until one succeeds.
-                "fresh_vehicles": state.last_accepted_vehicle_count if state.last_success_at else None,
-                "fresh_lines": state.last_accepted_line_count if state.last_success_at else None,
-            }
-            for name, state in sorted(poll_states.items())
-        },
+        "vehicle_types": vehicle_types,
     }
 
 
@@ -1080,6 +1513,23 @@ def _heartbeat_payload(
     updated_at: datetime,
     collection_started_at: str | None = None,
 ) -> dict[str, object]:
+    vehicle_types: dict[str, dict[str, object]] = {}
+    for name, state in sorted(poll_states.items()):
+        error_side, error_category = _mode_error_attribution(state, poll_states)
+        vehicle_types[name] = {
+            "last_attempt_at": _isoformat_utc(state.last_attempt_at),
+            "last_success_at": _isoformat_utc(state.last_success_at),
+            "last_accepted_rows": state.last_accepted_rows,
+            "last_dropped_stale_rows": state.last_dropped_stale_rows,
+            "last_dropped_future_rows": state.last_dropped_future_rows,
+            "last_parsed_rows": state.last_parsed_rows,
+            "last_accepted_vehicle_count": state.last_accepted_vehicle_count,
+            "last_accepted_line_count": state.last_accepted_line_count,
+            "consecutive_failures": state.consecutive_failures,
+            "last_error_type": state.last_error_type,
+            "error_side": error_side,
+            "error_category": error_category,
+        }
     payload: dict[str, object] = {
         "updated_at": _isoformat_utc(updated_at),
         "status": _heartbeat_status(poll_states),
@@ -1087,21 +1537,7 @@ def _heartbeat_payload(
         "poll_interval_seconds": config.poll_interval_seconds,
         "heartbeat_interval_seconds": config.heartbeat_interval_seconds,
         "gcs_prefix": config.gcs_prefix,
-        "vehicle_types": {
-            name: {
-                "last_attempt_at": _isoformat_utc(state.last_attempt_at),
-                "last_success_at": _isoformat_utc(state.last_success_at),
-                "last_accepted_rows": state.last_accepted_rows,
-                "last_dropped_stale_rows": state.last_dropped_stale_rows,
-                "last_dropped_future_rows": state.last_dropped_future_rows,
-                "last_parsed_rows": state.last_parsed_rows,
-                "last_accepted_vehicle_count": state.last_accepted_vehicle_count,
-                "last_accepted_line_count": state.last_accepted_line_count,
-                "consecutive_failures": state.consecutive_failures,
-                "last_error_type": state.last_error_type,
-            }
-            for name, state in sorted(poll_states.items())
-        },
+        "vehicle_types": vehicle_types,
     }
     if collection_started_at is not None:
         payload["collection_started_at"] = collection_started_at
