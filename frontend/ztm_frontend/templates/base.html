@@ -5,6 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="htmx-config" content='{"noSwap":[204,304,"4xx","5xx"]}'>
     <title>{% block title %}ZTM delays{% endblock %}</title>
+    <meta name="description" content="{% block meta_description %}Warsaw ZTM bus and tram delays measured from GPS.{% endblock %}">
+    <link rel="canonical" href="{% block canonical_url %}{{ public_url('index') }}{% endblock %}">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="{{ self.title().strip() }}">
+    <meta property="og:description" content="{{ self.meta_description().strip() }}">
+    <meta property="og:url" content="{{ self.canonical_url().strip() }}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700;800&display=swap" rel="stylesheet">

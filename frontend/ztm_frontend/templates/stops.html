@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% import "_widgets.html" as ui with context %}
 
-{% block title %}stops · ZTM delays{% endblock %}
+{% block title %}{%- if selected_stop_group_id is none -%}Stops · ZTM delays{%- else -%}{%- set requested_post = (requested_stop_id if requested_stop_id is defined and requested_stop_id else none) or (request.view_args or {}).get('post') or request.args.get('post') -%}{%- set post_name = selected_post.display_name if selected_post and selected_post.display_name else requested_post -%}{%- if summary -%}{{ summary.stop_group_name }}{%- if post_name %} {{ post_name }}{%- endif %} · ZTM delays{%- else -%}Stop {{ selected_stop_group_id }}{%- if post_name %} {{ post_name }}{%- endif %} · ZTM delays{%- endif -%}{%- endif -%}{% endblock %}
+{% block meta_description %}{%- if selected_stop_group_id is none -%}Warsaw bus and tram delays by stop.{%- else -%}{%- set requested_post = (requested_stop_id if requested_stop_id is defined and requested_stop_id else none) or (request.view_args or {}).get('post') or request.args.get('post') -%}{%- set post_name = selected_post.display_name if selected_post and selected_post.display_name else requested_post -%}{%- if summary -%}Arrival delays at {{ summary.stop_group_name }}{%- if post_name %} {{ post_name }}{%- endif %} in Warsaw.{%- else -%}Arrival delays at Warsaw stop {{ selected_stop_group_id }}{%- if post_name %} {{ post_name }}{%- endif %}.{%- endif -%}{%- endif -%}{% endblock %}
+{% block canonical_url %}{%- if selected_stop_group_id is none -%}{{ public_url('stops') }}{%- else -%}{%- set requested_post = (requested_stop_id if requested_stop_id is defined and requested_stop_id else none) or (request.view_args or {}).get('post') or request.args.get('post') -%}{%- set canonical_post = (selected_post.display_name if selected_post and selected_post.display_name else requested_post) if requested_post else none -%}{{ public_url('stops', stop_group_id=selected_stop_group_id, post=canonical_post, mode='tram' if selected_mode == 'tram' else none) }}{%- endif -%}{% endblock %}
 
 {% block body %}
   <div class="body">

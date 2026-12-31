@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% import "_widgets.html" as ui with context %}
 
-{% block title %}lines · ZTM delays{% endblock %}
+{% block title %}{%- if selected_line is none -%}Lines · ZTM delays{%- else -%}Line {{ summary.route_short_name if summary else selected_line }} · ZTM delays{%- endif -%}{% endblock %}
+{% block meta_description %}{%- if selected_line is none -%}Warsaw bus and tram delays by line.{%- elif summary -%}Warsaw {{ summary.mode }} {{ summary.route_short_name }} delays.{%- elif request.args.get('mode') in ['bus', 'tram'] -%}Warsaw {{ selected_mode }} {{ selected_line }} delays.{%- else -%}Warsaw line {{ selected_line }} delays.{%- endif -%}{% endblock %}
+{% block canonical_url %}{%- if selected_line is none -%}{{ public_url('lines') }}{%- else -%}{{ public_url('lines', line=selected_line, mode='tram' if selected_mode == 'tram' else none) }}{%- endif -%}{% endblock %}
 
 {% block body %}
   <div class="body">

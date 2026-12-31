@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
-{% block title %}trip · ZTM delays{% endblock %}
+{% block title %}{%- if trip -%}Line {{ trip.route_short_name }} · {{ trip.origin_stop_name }} → {{ trip.destination_stop_name }} · ZTM delays{%- else -%}Trip · ZTM delays{%- endif -%}{% endblock %}
+{% block meta_description %}{%- if trip -%}Warsaw {{ trip.mode }} {{ trip.route_short_name }}, {{ selected_date }}{%- if trip.scheduled_start_time and trip.scheduled_end_time %} ({{ trip.scheduled_start_time|time }} → {{ trip.scheduled_end_time|time }}){%- endif %}.{%- else -%}Warsaw ZTM trip delays.{%- endif -%}{% endblock %}
+{% block canonical_url %}{%- set canonical_trip_id = (trip_id if trip_id is defined and trip_id else none) or (trip.trip_id if trip and trip.trip_id else none) or (request.view_args or {}).get('trip_id') -%}{%- if canonical_trip_id -%}{%- if trip -%}{{ public_url('trip_detail', trip_id=canonical_trip_id, date=selected_date, vehicle=request.args.get('vehicle') or none) }}{%- else -%}{{ public_url('trip_detail', trip_id=canonical_trip_id) }}{%- endif -%}{%- else -%}{{ public_url('schedule') }}{%- endif -%}{% endblock %}
 
 {% block body %}
   <main class="main trip-detail-main">
