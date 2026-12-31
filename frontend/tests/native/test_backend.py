@@ -334,6 +334,9 @@ def test_shared_query_windows_and_getters_are_safe_across_threads() -> None:
 
 
 def test_four_threads_ordinary_planner_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise 4 simultaneous planner threads from localhost without tripping the default 3-global / 2-per-IP caps.
+    monkeypatch.setenv("ZTM_MAX_CONCURRENT_HEAVY", "4")
+    monkeypatch.setenv("ZTM_MAX_CONCURRENT_PER_IP", "4")
     app = _client(tmp_path, monkeypatch).application
     path = tmp_path / "planner" / "planner.duckdb"
     net = journey.network(path, DAY)
