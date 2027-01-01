@@ -1,0 +1,13 @@
+{
+  "name": "all_request_night_bus_n01",
+  "description": "Cross-midnight all-request night duty (#273), technical-leg revisit trim (#267), and 10 s speed-spike tolerance (#255)",
+  "source_gtfs_snapshot": "2026-12-21T01:00:00Z_340b5d0cd1fa",
+  "snapshot_id": "2026-12-21T01:00:00Z_30f229da39e8",
+  "service_date": "2026-12-21",
+  "processing_date": "2026-12-22",
+  "include_prior_gps": true,
+  "mode": "bus",
+  "line": "N01",
+  "brigade": "1",
+  "block_id": "2026-12-21:924452"
+}

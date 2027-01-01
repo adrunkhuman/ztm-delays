@@ -1,0 +1,13 @@
+{
+  "name": "tram_gps_gaps_tram_33",
+  "description": "Real tram duty with multi-minute GPS gaps, within-visit jitter (#256), and mixed complete/partial/uncertain outcomes",
+  "source_gtfs_snapshot": "2026-12-21T01:00:00Z_340b5d0cd1fa",
+  "snapshot_id": "2026-12-21T01:00:00Z_82c701b7f6b5",
+  "service_date": "2026-12-22",
+  "processing_date": "2026-12-22",
+  "include_prior_gps": false,
+  "mode": "tram",
+  "line": "33",
+  "brigade": "13",
+  "block_id": "2026-12-22:936609"
+}

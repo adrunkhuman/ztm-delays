@@ -1,0 +1,13 @@
+{
+  "name": "split_shift_tram_11",
+  "description": "Split-shift tram duty with >= 2 h garage break (#270) + dense 10 s tram GPS (#256)",
+  "source_gtfs_snapshot": "2026-12-21T01:00:00Z_340b5d0cd1fa",
+  "snapshot_id": "2026-12-21T01:00:00Z_292c7659c091",
+  "service_date": "2026-12-22",
+  "processing_date": "2026-12-22",
+  "include_prior_gps": false,
+  "mode": "tram",
+  "line": "11",
+  "brigade": "12",
+  "block_id": "2026-12-22:917457"
+}
