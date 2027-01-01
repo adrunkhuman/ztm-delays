@@ -1,0 +1,45 @@
+[project]
+name = "ztm-gtfs-rt-audit"
+version = "0.1.0"
+description = "Standalone Warsaw GTFS-RT snapshot sampler and offline matcher audit CLI."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "duckdb>=1.4.0",
+    "google-cloud-storage>=3.6.0",
+    "gtfs-realtime-bindings>=1.0.0",
+    "pyarrow>=22.0.0",
+    "requests>=2.32.5",
+    "tzdata>=2026.2",
+]
+
+[project.scripts]
+gtfs-rt-sampler = "gtfs_rt_audit.cli:main_sampler"
+gtfs-rt-audit = "gtfs_rt_audit.cli:main_audit"
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gtfs_rt_audit"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0",
+    "ruff>=0.15.0",
+    "ty>=0.0.15",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ty.environment]
+python-version = "3.13"

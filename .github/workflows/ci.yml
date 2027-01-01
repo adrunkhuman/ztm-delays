@@ -131,6 +131,40 @@ jobs:
         run: uv run pytest
         working-directory: matcher
 
+  gtfs-rt-audit:
+    name: GTFS-RT audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: gtfs_rt_audit/uv.lock
+
+      - name: Install gtfs-rt-audit dependencies
+        run: uv sync --locked
+        working-directory: gtfs_rt_audit
+
+      - name: Lint gtfs-rt-audit
+        run: uv run ruff check .
+        working-directory: gtfs_rt_audit
+
+      - name: Type check gtfs-rt-audit
+        run: uv run ty check
+        working-directory: gtfs_rt_audit
+
+      - name: Test gtfs-rt-audit
+        run: uv run pytest
+        working-directory: gtfs_rt_audit
+
   planner:
     name: Planner
     runs-on: ubuntu-latest
