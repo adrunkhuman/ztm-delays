@@ -841,6 +841,8 @@ def test_public_status_payload_is_an_allowlist_with_utc_z_timestamps() -> None:
                 "consecutive_failures": 0,
                 "fresh_vehicles": 7,
                 "fresh_lines": 4,
+                "error_side": None,
+                "error_category": None,
             },
             "tram": {
                 "last_attempt_at": None,
@@ -848,6 +850,8 @@ def test_public_status_payload_is_an_allowlist_with_utc_z_timestamps() -> None:
                 "consecutive_failures": 0,
                 "fresh_vehicles": None,
                 "fresh_lines": None,
+                "error_side": None,
+                "error_category": None,
             },
         },
     }
@@ -1347,6 +1351,524 @@ def test_dockerfile_defines_local_worker_healthcheck() -> None:
     assert (
         'HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["./healthcheck.sh"]' in dockerfile
     )
+
+
+class _StubHttpResponse:
+    def __init__(
+        self,
+        status_code: int = 200,
+        *,
+        text: str = "",
+        headers: dict[str, str] | None = None,
+        json_payload: object = None,
+        reason: str = "Error",
+    ) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.content = text.encode("utf-8")
+        self.headers = headers or {}
+        self._json_payload = json_payload
+        self.reason = reason
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:  # noqa: PLR2004
+            raise requests.HTTPError(f"{self.status_code} {self.reason}", response=cast("requests.Response", self))
+
+    def json(self) -> object:
+        if self._json_payload is not None:
+            return self._json_payload
+        return json.loads(self.text)
+
+
+class _FakeSocksProxyError(OSError):
+    """Mimics PySocks ProxyConnectionError wrapped inside requests.ConnectionError."""
+
+
+class _ProxyConnectionError(OSError):
+    """Mimics PySocks ProxyConnectionError by class name."""
+
+
+def test_layer1_classifies_proxy_errors_and_does_not_misclassify_socks_read_timeout() -> None:
+    proxy = "socks5h://127.0.0.1:1055"
+    config = _config(api_proxy=proxy)
+
+    class _RaiseSession:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise self.exc
+
+    for exc in (
+        requests.exceptions.ProxyError("Cannot connect to proxy"),
+        requests.ConnectionError("Failed to connect to 127.0.0.1:1055: Connection refused"),
+        requests.ConnectionError(_ProxyConnectionError("SOCKS5 connection refused")),
+        requests.ConnectionError(_FakeSocksProxyError("socks failure")),
+    ):
+        result = poller._poll_vehicle_type(
+            cast("requests.Session", _RaiseSession(exc)),
+            config,
+            poller.VehicleType(1, "bus"),
+            defaultdict(list),
+        )
+        assert (result.error_side, result.error_category) == ("local", "proxy_error")
+
+    # A read timeout through SOCKSHTTPSConnectionPool to dane.um.warszawa.pl is NOT a proxy refusal.
+    timeout_exc = requests.ReadTimeout(
+        "SOCKSHTTPSConnectionPool(host='dane.um.warszawa.pl', port=443): Read timed out."
+    )
+    timeout_result = poller._poll_vehicle_type(
+        cast("requests.Session", _RaiseSession(timeout_exc)),
+        config,
+        poller.VehicleType(1, "bus"),
+        defaultdict(list),
+    )
+    assert (timeout_result.error_side, timeout_result.error_category) == ("unknown", "unknown")
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_error_type", "expected"),
+    [
+        (
+            _StubHttpResponse(503, text="Service Unavailable", reason="Service Unavailable"),
+            "request_error",
+            ("upstream", "upstream_http_5xx"),
+        ),
+        (
+            _StubHttpResponse(500, text="Internal Server Error", reason="Internal Server Error"),
+            "request_error",
+            ("upstream", "upstream_http_5xx"),
+        ),
+        (
+            _StubHttpResponse(
+                404,
+                text="<html><title>Niedostępność serwisu</title><body>Aktualnie prowadzone są prace serwisowe</body></html>",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                reason="Not Found",
+            ),
+            "request_error",
+            ("upstream", "upstream_maintenance"),
+        ),
+        (
+            _StubHttpResponse(
+                200,
+                text="<!doctype html><html><title>Niedostępność serwisu</title><p>prace serwisowe</p></html>",
+                headers={"Content-Type": "text/html"},
+                reason="OK",
+            ),
+            "malformed_json",
+            ("upstream", "upstream_maintenance"),
+        ),
+        (
+            _StubHttpResponse(
+                404,
+                text='{"error":"not found"}',
+                headers={"Content-Type": "application/json"},
+                reason="Not Found",
+            ),
+            "request_error",
+            ("contract", "endpoint_not_found"),
+        ),
+        (
+            _StubHttpResponse(404, text="<html><body>Not Found</body></html>", headers={"Content-Type": "text/html"}),
+            "request_error",
+            ("unknown", "unknown"),
+        ),
+        (
+            _StubHttpResponse(401, text='{"error":"unauthorized"}', headers={"Content-Type": "application/json"}),
+            "request_error",
+            ("local", "auth_error"),
+        ),
+        (
+            _StubHttpResponse(403, text="Forbidden"),
+            "request_error",
+            ("ambiguous", "blocked_or_rate_limited"),
+        ),
+        (
+            _StubHttpResponse(429, text="Too Many Requests"),
+            "request_error",
+            ("ambiguous", "blocked_or_rate_limited"),
+        ),
+    ],
+)
+def test_layer1_classifies_http_and_maintenance_responses(
+    response: _StubHttpResponse,
+    expected_error_type: str,
+    expected: tuple[str, str],
+) -> None:
+    class _Session:
+        def post(self, *_args: object, **_kwargs: object) -> _StubHttpResponse:
+            return response
+
+    result = poller._poll_vehicle_type(
+        cast("requests.Session", _Session()),
+        _config(),
+        poller.VehicleType(1, "bus"),
+        defaultdict(list),
+    )
+
+    assert result.succeeded is False
+    assert result.error_type == expected_error_type
+    assert (result.error_side, result.error_category) == expected
+
+
+def test_zero_triangulation_probes_when_healthy_or_legacy_succeeds() -> None:
+    get_urls: list[str] = []
+
+    class _HealthyPrimarySession(FakeSession):
+        def get(self, url: str, **_kwargs: object) -> FakeEgressResponse:
+            get_urls.append(url)
+            raise AssertionError("no probes allowed when primary succeeds")
+
+    config = _config()
+    states = {vt.name: poller.PollState(vt.name) for vt in config.vehicle_types}
+    triangulation = poller.TriangulationState()
+    poller._poll_vehicle_types(
+        cast("requests.Session", _HealthyPrimarySession()), config, poller._empty_buffers(config), states
+    )
+    poller._maybe_triangulate(cast("requests.Session", _HealthyPrimarySession()), config, states, triangulation)
+    assert get_urls == []
+    assert all(s.last_error_side is None and s.last_error_category is None for s in states.values())
+
+    class _LegacySucceedsSession:
+        def post(self, *_args: object, **_kwargs: object) -> _StubHttpResponse:
+            return _StubHttpResponse(
+                404,
+                text="<html><title>Niedostępność serwisu</title></html>",
+                headers={"Content-Type": "text/html"},
+            )
+
+        def get(self, url: str, **_kwargs: object) -> _StubHttpResponse:
+            get_urls.append(url)
+            assert url == poller.LEGACY_API_URL
+            return _StubHttpResponse(200, json_payload=FakeResponse().json())
+
+    legacy_config = replace(_config(), legacy_api_key="legacy-secret")
+    legacy_states = {vt.name: poller.PollState(vt.name) for vt in legacy_config.vehicle_types}
+    legacy_session = cast("requests.Session", _LegacySucceedsSession())
+    poller._poll_vehicle_types(legacy_session, legacy_config, poller._empty_buffers(legacy_config), legacy_states)
+    poller._maybe_triangulate(legacy_session, legacy_config, legacy_states, poller.TriangulationState())
+    assert get_urls == [poller.LEGACY_API_URL, poller.LEGACY_API_URL]
+    assert all(s.consecutive_failures == 0 and s.last_error_side is None for s in legacy_states.values())
+
+
+@pytest.mark.parametrize(
+    ("api_action", "egress_action", "portal_action", "expected", "expect_portal_probe"),
+    [
+        (
+            lambda: (_ for _ in ()).throw(requests.Timeout("timed out")),
+            lambda: _StubHttpResponse(200, json_payload={"country": "DE"}),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>"),
+            ("local", "egress_error"),
+            False,
+        ),
+        (
+            lambda: (_ for _ in ()).throw(requests.ConnectionError("dns failure")),
+            lambda: (_ for _ in ()).throw(requests.Timeout("egress timed out")),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>"),
+            ("local", "egress_error"),
+            False,
+        ),
+        (
+            lambda: (_ for _ in ()).throw(requests.Timeout("timed out")),
+            lambda: (_ for _ in ()).throw(requests.exceptions.ProxyError("proxy refused")),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>"),
+            ("local", "proxy_error"),
+            False,
+        ),
+        (
+            lambda: (_ for _ in ()).throw(requests.Timeout("timed out")),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: (_ for _ in ()).throw(requests.ConnectionError("refused")),
+            ("upstream", "upstream_unreachable"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(404, text="<html>Not Found</html>", headers={"Content-Type": "text/html"}),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(
+                200,
+                text="<html><title>Niedostępność serwisu</title><p>prace serwisowe</p></html>",
+                headers={"Content-Type": "text/html"},
+            ),
+            ("upstream", "upstream_maintenance"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(404, text="<html>Not Found</html>", headers={"Content-Type": "text/html"}),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(502, text="Bad Gateway"),
+            ("upstream", "upstream_http_5xx"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(404, text="<html>Not Found</html>", headers={"Content-Type": "text/html"}),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(
+                200, text="<html><title>Otwarte Dane</title></html>", headers={"Content-Type": "text/html"}
+            ),
+            ("contract", "endpoint_not_found"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(401, text="Unauthorized"),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(
+                200, text="<html><title>Otwarte Dane</title></html>", headers={"Content-Type": "text/html"}
+            ),
+            ("local", "auth_error"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(401, text="Unauthorized"),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(
+                200, text="<html><title>Niedostępność serwisu</title></html>", headers={"Content-Type": "text/html"}
+            ),
+            ("upstream", "upstream_maintenance"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(403, text="Forbidden"),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>", headers={"Content-Type": "text/html"}),
+            ("ambiguous", "blocked_or_rate_limited"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(429, text="Too Many Requests"),
+            lambda: _StubHttpResponse(200, json_payload={"country": "PL"}),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>", headers={"Content-Type": "text/html"}),
+            ("ambiguous", "blocked_or_rate_limited"),
+            True,
+        ),
+        (
+            lambda: _StubHttpResponse(403, text="Forbidden"),
+            lambda: _StubHttpResponse(200, json_payload={"country": "NL"}),
+            lambda: _StubHttpResponse(200, text="<html>portal</html>", headers={"Content-Type": "text/html"}),
+            ("local", "egress_error"),
+            False,
+        ),
+    ],
+)
+def test_layer2_triangulation_runs_at_threshold_and_classifies(
+    api_action: object,
+    egress_action: object,
+    portal_action: object,
+    expected: tuple[str, str],
+    expect_portal_probe: bool,
+) -> None:
+    proxy = "socks5h://127.0.0.1:1055"
+    config = _config(api_proxy=proxy, egress_check_url=EGRESS_CHECK_URL)
+    probe_calls: list[tuple[str, dict[str, str] | None]] = []
+
+    class _Session:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            return cast("poller.Callable[[], object]", api_action)()
+
+        def get(self, url: str, *, timeout: float, proxies: dict[str, str] | None) -> object:
+            assert timeout == EXPECTED_TIMEOUT_SECONDS
+            probe_calls.append((url, proxies))
+            if url == EGRESS_CHECK_URL:
+                return cast("poller.Callable[[], object]", egress_action)()
+            if url == poller.UPSTREAM_PORTAL_URL:
+                return cast("poller.Callable[[], object]", portal_action)()
+            raise AssertionError(f"unexpected URL: {url}")
+
+    states = {vt.name: poller.PollState(vt.name) for vt in config.vehicle_types}
+    triangulation = poller.TriangulationState()
+    buffers = poller._empty_buffers(config)
+
+    # First two failures stay below the threshold: zero triangulation probes.
+    session = cast("requests.Session", _Session())
+    for _ in range(2):
+        poller._poll_vehicle_types(session, config, buffers, states)
+        poller._maybe_triangulate(session, config, states, triangulation)
+    assert probe_calls == []
+
+    # Third failure triggers Layer 2 triangulation once for both modes.
+    poller._poll_vehicle_types(session, config, buffers, states)
+    poller._maybe_triangulate(session, config, states, triangulation)
+    expected_urls = [EGRESS_CHECK_URL, poller.UPSTREAM_PORTAL_URL] if expect_portal_probe else [EGRESS_CHECK_URL]
+    assert [url for url, _ in probe_calls] == expected_urls
+    assert all(proxies == {"http": proxy, "https": proxy} for _, proxies in probe_calls)
+    for state in states.values():
+        assert (state.last_error_side, state.last_error_category) == expected
+
+
+def test_layer2_triangulation_honors_cooldown_and_resets_cached_verdict_on_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(poller.time, "monotonic", lambda: clock[0])
+    egress_country = ["PL"]
+    portal_fails = [True]
+    api_succeeds = [False]
+    probe_urls: list[str] = []
+
+    class _Session:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            if api_succeeds[0]:
+                return FakeResponse()
+            raise requests.Timeout("timed out")
+
+        def get(self, url: str, **_kwargs: object) -> object:
+            probe_urls.append(url)
+            if url == EGRESS_CHECK_URL:
+                return _StubHttpResponse(200, json_payload={"country": egress_country[0]})
+            if portal_fails[0]:
+                raise requests.ConnectionError("unreachable")
+            return _StubHttpResponse(200, text="<html>ok</html>", headers={"Content-Type": "text/html"})
+
+    config = _config(egress_check_url=EGRESS_CHECK_URL)
+    states = {vt.name: poller.PollState(vt.name) for vt in config.vehicle_types}
+    triangulation = poller.TriangulationState()
+    buffers = poller._empty_buffers(config)
+
+    session = cast("requests.Session", _Session())
+    for _ in range(3):
+        poller._poll_vehicle_types(session, config, buffers, states)
+        poller._maybe_triangulate(session, config, states, triangulation)
+    assert len(probe_urls) == 2  # noqa: PLR2004
+    assert states["bus"].last_error_category == "upstream_unreachable"
+
+    # Within cooldown: no new probe, cached verdict preserved.
+    clock[0] += 60.0
+    egress_country[0] = "DE"
+    poller._poll_vehicle_types(session, config, buffers, states)
+    poller._maybe_triangulate(session, config, states, triangulation)
+    assert len(probe_urls) == 2  # noqa: PLR2004
+    assert states["bus"].last_error_category == "upstream_unreachable"
+
+    # After cooldown: re-probe runs and updates verdict.
+    clock[0] += poller.TRIANGULATION_COOLDOWN_SECONDS
+    poller._poll_vehicle_types(session, config, buffers, states)
+    poller._maybe_triangulate(session, config, states, triangulation)
+    assert len(probe_urls) == 3  # noqa: PLR2004
+    assert (states["bus"].last_error_side, states["bus"].last_error_category) == ("local", "egress_error")
+
+    # Full recovery clears error state and cached probe verdict, while keeping cooldown timestamp.
+    api_succeeds[0] = True
+    poller._poll_vehicle_types(session, config, buffers, states)
+    poller._maybe_triangulate(session, config, states, triangulation)
+    assert states["bus"].last_error_side is None
+    assert states["bus"].last_error_category is None
+    assert triangulation.last_probe is None
+    assert triangulation.last_probe_monotonic is not None
+
+
+def test_layer2_skips_probes_when_layer1_is_definitive() -> None:
+    class _MaintenanceSession:
+        def post(self, *_args: object, **_kwargs: object) -> _StubHttpResponse:
+            return _StubHttpResponse(
+                404,
+                text="<html><title>Niedostępność serwisu</title></html>",
+                headers={"Content-Type": "text/html"},
+            )
+
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise AssertionError("Layer 2 probe should not run when Layer 1 is already definitive")
+
+    config = _config()
+    states = {vt.name: poller.PollState(vt.name) for vt in config.vehicle_types}
+    triangulation = poller.TriangulationState()
+    session = cast("requests.Session", _MaintenanceSession())
+    for _ in range(4):
+        poller._poll_vehicle_types(session, config, poller._empty_buffers(config), states)
+        poller._maybe_triangulate(session, config, states, triangulation)
+    assert all(
+        (s.last_error_side, s.last_error_category) == ("upstream", "upstream_maintenance") for s in states.values()
+    )
+
+
+def test_partial_outage_attributes_upstream_partial_with_zero_probes() -> None:
+    now = datetime(2026, 1, 15, 12, tzinfo=UTC)
+
+    class _PartialSession:
+        def post(self, _url: str, *, json: dict[str, int], **_kwargs: object) -> object:
+            if json["type"] == 1:
+                return FakeResponse()
+            raise requests.Timeout("tram timed out")
+
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise AssertionError("no Layer 2 probes while another mode is healthy")
+
+    config = _config()
+    states = {vt.name: poller.PollState(vt.name) for vt in config.vehicle_types}
+    triangulation = poller.TriangulationState()
+    session = cast("requests.Session", _PartialSession())
+    for _ in range(4):
+        poller._poll_vehicle_types(session, config, poller._empty_buffers(config), states)
+        poller._maybe_triangulate(session, config, states, triangulation)
+
+    private = poller._heartbeat_payload(config, states, now)
+    public = poller._public_status_payload(config, states, now)
+    assert private["status"] == "degraded"
+    for payload in (private, public):
+        vts = cast("dict[str, dict[str, object]]", payload["vehicle_types"])
+        assert (vts["bus"]["error_side"], vts["bus"]["error_category"]) == (None, None)
+        assert (vts["tram"]["error_side"], vts["tram"]["error_category"]) == ("upstream", "upstream_partial")
+
+    # Once bus also fails, tram is no longer a partial outage.
+    poller._update_poll_state(states["bus"], poller.PollResult("bus", now, succeeded=False, error_type="request_error"))
+    both_down = cast(
+        "dict[str, dict[str, object]]", poller._public_status_payload(config, states, now)["vehicle_types"]
+    )
+    assert both_down["tram"]["error_category"] != "upstream_partial"
+
+
+def test_legacy_fallback_failure_classifies_without_leaking_key() -> None:
+    legacy_value = "legacy-key-999"
+
+    class _Legacy503Session:
+        def post(self, *_args: object, **_kwargs: object) -> _StubHttpResponse:
+            return _StubHttpResponse(404, text="<html>Not Found</html>", headers={"Content-Type": "text/html"})
+
+        def get(self, *_args: object, **_kwargs: object) -> _StubHttpResponse:
+            return _StubHttpResponse(503, text="Service Unavailable", reason="Service Unavailable")
+
+    config = replace(_config(), legacy_api_key=legacy_value)
+    result = poller._poll_vehicle_type(
+        cast("requests.Session", _Legacy503Session()), config, poller.VehicleType(1, "bus"), defaultdict(list)
+    )
+    assert (result.error_side, result.error_category) == ("upstream", "upstream_http_5xx")
+
+    class _LegacyProxyFailSession:
+        def post(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.Timeout("primary timed out")
+
+        def get(self, *_args: object, **_kwargs: object) -> object:
+            raise requests.ConnectionError(f"127.0.0.1:1055 refused for {poller.LEGACY_API_URL}?apikey={legacy_value}")
+
+    with pytest.raises(requests.exceptions.ProxyError) as exc_info:
+        poller._poll_api(cast("requests.Session", _LegacyProxyFailSession()), config, poller.VehicleType(1, "bus"))
+    assert legacy_value not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+    proxy_result = poller._poll_vehicle_type(
+        cast("requests.Session", _LegacyProxyFailSession()), config, poller.VehicleType(1, "bus"), defaultdict(list)
+    )
+    assert (proxy_result.error_side, proxy_result.error_category) == ("local", "proxy_error")
+
+
+def test_public_status_enforces_privacy_allowlist_for_error_fields() -> None:
+    now = datetime(2026, 1, 15, 12, tzinfo=UTC)
+    state = poller.PollState("bus")
+    state.consecutive_failures = 4
+    state.last_error_type = "request_error"
+    state.last_error_side = "socks5h://127.0.0.1:1055 internal-host"
+    state.last_error_category = "ProxyError: https://dane.um.warszawa.pl/?apikey=secret"
+
+    public = poller._public_status_payload(_config(), {"bus": state}, now)
+    serialized = json.dumps(public)
+    bus = cast("dict[str, dict[str, object]]", public["vehicle_types"])["bus"]
+
+    assert bus["error_side"] == "unknown"
+    assert bus["error_category"] == "unknown"
+    assert "last_error_type" not in bus
+    assert "127.0.0.1" not in serialized
+    assert "secret" not in serialized
+    assert "dane.um.warszawa.pl" not in serialized
 
 
 def _config(

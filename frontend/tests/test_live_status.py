@@ -256,7 +256,15 @@ def test_malformed_live_is_rejected(payload: object) -> None:
 
 
 def test_live_fields_are_coerced_defensively() -> None:
-    payload = live_payload(bus={"fresh_vehicles": "many", "consecutive_failures": -2, "last_success_at": "nope"})
+    payload = live_payload(
+        bus={
+            "fresh_vehicles": "many",
+            "consecutive_failures": -2,
+            "last_success_at": "nope",
+            "error_side": "internal-host",
+            "error_category": "<script>alert(1)</script>",
+        }
+    )
     payload["vehicle_types"]["tram"] = "broken"
     modes = live_status.parse_live(payload)["modes"]  # type: ignore[index]
     assert modes["bus"] | {} == {
@@ -264,8 +272,94 @@ def test_live_fields_are_coerced_defensively() -> None:
         "consecutive_failures": 0,
         "fresh_vehicles": None,
         "fresh_lines": 200.0,
+        "error_side": None,
+        "error_category": None,
     }
     assert modes["tram"]["fresh_vehicles"] is None
+    assert modes["tram"]["error_side"] is None
+    assert modes["tram"]["error_category"] is None
+
+
+def test_parse_live_is_backward_compatible_without_error_attribution_fields() -> None:
+    legacy = live_payload(bus={"consecutive_failures": 4})
+    assert "error_side" not in legacy["vehicle_types"]["bus"]
+    assert "error_category" not in legacy["vehicle_types"]["bus"]
+    parsed = live_status.parse_live(legacy)
+    assert parsed is not None
+    assert parsed["modes"]["bus"]["error_side"] is None
+    assert parsed["modes"]["bus"]["error_category"] is None
+    view = live_status.build_live(parsed, live_status.parse_history(history_payload()), NOW)
+    assert mode_of(view)["state"] == "API not answering"
+    assert mode_of(view)["error_detail"] is None
+
+
+@pytest.mark.parametrize(
+    ("error_side", "error_category", "expected_state", "expected_detail"),
+    [
+        ("upstream", "upstream_maintenance", "Warsaw API maintenance", "upstream · city portal reports maintenance"),
+        ("upstream", "upstream_http_5xx", "Warsaw API server error", "upstream · city API returning 5xx errors"),
+        (
+            "upstream",
+            "upstream_unreachable",
+            "Warsaw API unreachable",
+            "upstream · city API unreachable from Polish egress",
+        ),
+        ("upstream", "upstream_partial", "Warsaw API partial outage", "upstream · other mode still answering"),
+        ("local", "proxy_error", "collector proxy error", "collector · local SOCKS proxy not answering"),
+        ("local", "egress_error", "collector egress error", "collector · Polish egress route unavailable"),
+        ("local", "auth_error", "collector auth error", "collector · API token rejected"),
+        ("contract", "endpoint_not_found", "API endpoint changed", "contract · endpoint returned 404"),
+        (
+            "ambiguous",
+            "blocked_or_rate_limited",
+            "API blocked or rate-limited",
+            "ambiguous · HTTP 403/429 over Polish egress",
+        ),
+        ("local", "unknown", "collector error", "collector · poll failing on collector side"),
+        ("upstream", "unknown", "Warsaw API error", "upstream · poll failing on Warsaw side"),
+        ("contract", "unknown", "API contract error", "contract · unexpected API response"),
+        ("ambiguous", "unknown", "API not answering", "ambiguous · could be upstream or collector"),
+        ("unknown", "unknown", "API not answering", None),
+        (None, None, "API not answering", None),
+    ],
+)
+def test_failure_attribution_maps_all_allowlisted_categories_and_sides(
+    error_side: str | None,
+    error_category: str | None,
+    expected_state: str,
+    expected_detail: str | None,
+) -> None:
+    view = derive(
+        live_payload(bus={"consecutive_failures": 3, "error_side": error_side, "error_category": error_category}),
+        history_payload(),
+    )
+    bus = mode_of(view)
+    assert (bus["state"], bus["tone"]) == (expected_state, "problem")
+    assert bus["error_detail"] == expected_detail
+    assert view["overall"] == ("problems", "feed problems")
+
+
+def test_failure_attribution_is_hidden_below_threshold_or_when_poller_silent() -> None:
+    below = derive(
+        live_payload(
+            bus={"consecutive_failures": 2, "error_side": "upstream", "error_category": "upstream_maintenance"}
+        ),
+        history_payload(),
+    )
+    assert mode_of(below)["state"] == "normal"
+    assert mode_of(below)["error_detail"] is None
+    assert mode_of(below)["error_category"] is None
+
+    silent = derive(
+        live_payload(
+            age=181,
+            bus={"consecutive_failures": 5, "error_side": "upstream", "error_category": "upstream_maintenance"},
+        ),
+        history_payload(),
+    )
+    assert mode_of(silent)["state"] == "poller silent"
+    assert mode_of(silent)["error_detail"] is None
+    assert mode_of(silent)["error_category"] is None
 
 
 def test_history_rejects_inconsistent_series() -> None:
@@ -601,6 +695,51 @@ def test_status_pill_reflects_a_thin_feed(gcs: FakeStore, status_page: FlaskClie
     html = status_page.get("/status/live").get_data(as_text=True)
     assert 'class="status-pill problems"' in html
     assert "thin feed" in html
+
+
+def test_status_renders_failure_attribution_and_sanitizes_unknown_values(
+    gcs: FakeStore, status_page: FlaskClient
+) -> None:
+    objects = fresh_fixture()
+    objects[live_status.LIVE_OBJECT]["vehicle_types"]["bus"].update(
+        consecutive_failures=4, error_side="upstream", error_category="upstream_maintenance"
+    )
+    objects[live_status.LIVE_OBJECT]["vehicle_types"]["tram"].update(
+        consecutive_failures=4, error_side="local", error_category="proxy_error"
+    )
+    gcs.objects.update(objects)
+
+    html = status_page.get("/status").get_data(as_text=True)
+    assert 'class="status-pill problems"' in html
+    assert "Warsaw API maintenance" in html
+    assert "upstream · city portal reports maintenance" in html
+    assert "collector proxy error" in html
+    assert "collector · local SOCKS proxy not answering" in html
+
+    # Partial outage renders one healthy mode and one upstream partial mode.
+    partial = fresh_fixture()
+    partial[live_status.LIVE_OBJECT]["vehicle_types"]["tram"].update(
+        consecutive_failures=3, error_side="upstream", error_category="upstream_partial"
+    )
+    gcs.objects.update(partial)
+    live_status.clear_cache()
+    partial_html = status_page.get("/status/live").get_data(as_text=True)
+    assert "Warsaw API partial outage" in partial_html
+    assert "upstream · other mode still answering" in partial_html
+
+    # Unrecognized/raw values never leak into rendered HTML.
+    malicious = fresh_fixture()
+    malicious[live_status.LIVE_OBJECT]["vehicle_types"]["bus"].update(
+        consecutive_failures=3,
+        error_side="secret-host.internal",
+        error_category="ProxyError: socks5h://127.0.0.1:1055",
+    )
+    gcs.objects.update(malicious)
+    live_status.clear_cache()
+    sanitized_html = status_page.get("/status/live").get_data(as_text=True)
+    assert "API not answering" in sanitized_html
+    assert "secret-host.internal" not in sanitized_html
+    assert "127.0.0.1" not in sanitized_html
 
 
 @pytest.mark.parametrize("bad", [b"{", b"[]", b"", Forbidden("denied")])

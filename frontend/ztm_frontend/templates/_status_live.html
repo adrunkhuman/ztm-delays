@@ -22,6 +22,9 @@
             <span class="tag {{ mode }}">{{ mode|upper }}</span>
             <span class="status-state {{ m.tone }}">{% if m.tone == 'problem' %}<span aria-hidden="true">▲ </span>{% endif %}{{ m.state }}</span>
           </div>
+          {% if m.error_detail %}
+            <p class="status-range live-cause">{{ m.error_detail }}</p>
+          {% endif %}
           <div class="live-figure">
             <span class="live-big">{{ '{:,}'.format(m.fresh) if m.fresh is not none else 'n/a' }}</span>
             <span class="status-range">fresh {{ 'buses' if mode == 'bus' else 'trams' }} in feed</span>
