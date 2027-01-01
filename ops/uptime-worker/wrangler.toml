@@ -1,0 +1,12 @@
+name = "ztm-uptime-check"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+# Replace with your public frontend /health URL before deploying.
+HEALTH_URL = "https://example.com/health"
+# Per-probe timeout in milliseconds.
+HEALTH_TIMEOUT_MS = "10000"
