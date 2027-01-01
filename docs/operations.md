@@ -199,6 +199,8 @@ waitress-serve --host=0.0.0.0 --port=5000 --threads=4 --call ztm_frontend.app:cr
 
 The Rust search detaches the GIL and uses owned native memory, so independent requests can run routing in parallel across the existing four Waitress threads. Networks are immutable; permission caches are synchronized across a search's windows, and each mutable window rejects simultaneous use. Before adding threads or processes, measure concurrent search peaks, duplicated network-cache memory, and cold/live-refresh peaks.
 
+In-process concurrency caps (`ZTM_MAX_CONCURRENT_HEAVY=3`, `ZTM_MAX_CONCURRENT_PER_IP=2`, `ZTM_CONCURRENCY_RETRY_AFTER=5`) keep one Waitress thread free for `/health`, static assets, and immediate `429`/`503` rejections. Proxy headers are ignored by default so direct callers cannot spoof client IPs: set `ZTM_TRUST_CF_HEADER=true` when the frontend is reachable only through Cloudflare, or `ZTM_TRUSTED_PROXY_HOPS` (`1` behind Traefik, `2` behind Cloudflare + Traefik) to extract the client IP from `X-Forwarded-For`. See [Concurrency caps](../frontend/README.md#concurrency-caps).
+
 ## Local address lookup
 
 Set `ZTM_GEOCODING_DB` to a schema-version-1 SQLite file under the container's serving mount, for example `/serving/geocoding/addresses.sqlite`. Address lookup is local-only.

@@ -25,7 +25,7 @@ from flask import (
     url_for,
 )
 
-from ztm_frontend import db, live_status, planner, planner_text, planner_warmup, queries, sqlite_geocoding
+from ztm_frontend import concurrency, db, live_status, planner, planner_text, planner_warmup, queries, sqlite_geocoding
 from ztm_frontend.sqlite_geocoding import GeocodingError
 
 EARLY_DELAY_SECONDS = -60
@@ -77,6 +77,7 @@ def create_app() -> Flask:  # noqa: C901
     )
     _register_template_filters(app)
     app.teardown_appcontext(db.close_request_connections)
+    concurrency.install_concurrency_limiter(app)
     _add_planner_routes(app)
 
     @app.context_processor

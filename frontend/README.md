@@ -24,6 +24,18 @@ docker build -f frontend/Dockerfile -t ztm-frontend .
 
 It uses Waitress on port 5000. Mount serving storage read-only and set `ZTM_DUCKDB_PATH` to the catalog. Connections last for one request, so later requests see refreshed data without restarting the app. The [publication procedure](../docs/operations.md#serving-publication) covers shared paths and export replacement.
 
+### Concurrency caps
+
+Waitress runs with `--threads=4`. To stop slow archive or planner bursts from starving every worker thread, [concurrency.py](ztm_frontend/concurrency.py) enforces stateless in-process concurrency caps on dynamic routes (`/`, `/lines*`, `/stops*`, `/trips*`, `/schedule/`, `/map`, `/map/segments`, `/planner*`, `/status*`) while exempting `/health`, `/static/*`, `/robots.txt`, `/sitemap.xml`, and static map files (`/map/<month>/<file>`). Exceeding the per-IP cap immediately returns `429 Too Many Requests`; exceeding the global cap immediately returns `503 Service Unavailable`. Both responses include `Retry-After` and `Cache-Control: no-store`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ZTM_MAX_CONCURRENT_HEAVY` | `3` | Maximum concurrent dynamic requests across all clients (leaves one of four Waitress threads free for `/health` and fast rejections). |
+| `ZTM_MAX_CONCURRENT_PER_IP` | `2` | Maximum concurrent dynamic requests per resolved client IP. |
+| `ZTM_CONCURRENCY_RETRY_AFTER` | `5` | `Retry-After` header value in seconds on `429`/`503` responses. |
+| `ZTM_TRUST_CF_HEADER` | `false` | Trust `CF-Connecting-IP` for client IP resolution. Enable only when the container is reachable exclusively via Cloudflare. |
+| `ZTM_TRUSTED_PROXY_HOPS` | `0` | Number of trusted reverse proxies appending to `X-Forwarded-For` (`1` for Traefik alone, `2` for Cloudflare → Traefik). Spoofed header values are ignored when `0` or left of the trusted hop count. |
+
 ## Reading the archive
 
 Trip times display in `Europe/Warsaw`; status timestamps use UTC. Delay is actual minus scheduled arrival time.
