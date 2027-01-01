@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% import "_widgets.html" as ui with context %}
 
-{% block title %}overview · ZTM delays{% endblock %}
+{% block title %}ZTM delays{% endblock %}
+{% block meta_description %}Warsaw ZTM bus and tram delays measured from GPS.{% endblock %}
+{% block canonical_url %}{{ public_url('index') }}{% endblock %}
 
 {% block body %}
   <div class="body">

@@ -10,6 +10,7 @@ from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 import duckdb
 import pytz
@@ -47,6 +48,29 @@ PLANNER_ARGS = (
 PLANNER_LANG_COOKIE = "planner_lang"
 PLANNER_LANG_COOKIE_SECONDS = 365 * 86_400
 DEFAULT_HEALTH_MAX_STALE_HOURS = 48.0
+ROBOTS_DISALLOW = (
+    "/map/segments",
+    "/planner/results",
+    "/planner/suggest",
+    "/planner/reverse",
+    "/planner/trip/",
+    "/planner?",
+    "/status/live",
+    "/*?*date=",
+    "/*?*window=",
+    "/*?*page=",
+    "/*?*picker_page=",
+    "/*?*sort=",
+    "/*?*rank=",
+    "/*?*q=",
+    "/*?*view=",
+    "/*?*post=",
+    "/*?*trip=",
+    "/*?*vehicle=",
+    "/*?*return_date=",
+    "/*?*month=",
+    "/*?*period=",
+)
 
 
 def create_app() -> Flask:  # noqa: C901
@@ -75,6 +99,7 @@ def create_app() -> Flask:  # noqa: C901
     app.config["ZTM_HEALTH_MAX_STALE_HOURS"] = _parse_health_max_stale_hours(
         os.environ.get("ZTM_HEALTH_MAX_STALE_HOURS")
     )
+    app.config["ZTM_PUBLIC_BASE_URL"] = os.environ.get("ZTM_PUBLIC_BASE_URL", "").strip().rstrip("/") or None
     _register_template_filters(app)
     app.teardown_appcontext(db.close_request_connections)
     concurrency.install_concurrency_limiter(app)
@@ -95,6 +120,7 @@ def create_app() -> Flask:  # noqa: C901
             "navigation_date": _selected_date_arg(),
             "grouped_windows_available": grouped_windows_available,
             "scope_href": _scope_href,
+            "public_url": _public_url,
             "asset": asset,
             "map_available": bool(_map_months()),
             "planner_available": current_app.config["ZTM_PLANNER_PATH"].is_file(),
@@ -181,6 +207,7 @@ def create_app() -> Flask:  # noqa: C901
     def trip_detail(trip_id: str) -> str:
         return render_template(
             "trip_detail.html",
+            trip_id=trip_id,
             **queries.get_trip_detail(
                 current_app.config["ZTM_DUCKDB_PATH"],
                 trip_id,
@@ -223,6 +250,7 @@ def create_app() -> Flask:  # noqa: C901
 
     _add_health_route(app)
     _add_status_routes(app)
+    _add_metadata_routes(app)
 
     return app
 
@@ -301,6 +329,31 @@ def _parse_health_max_stale_hours(raw: str | None) -> float:
     if not math.isfinite(hours) or hours <= 0:
         raise ValueError("ZTM_HEALTH_MAX_STALE_HOURS must be a positive number")
     return hours
+
+
+def _add_metadata_routes(app: Flask) -> None:
+    @app.get("/robots.txt")
+    def robots_txt() -> Response:
+        rules = "\n".join(f"Disallow: {path}" for path in ROBOTS_DISALLOW)
+        body = f"User-agent: *\nAllow: /\n{rules}\n\nSitemap: {_public_url('sitemap_xml')}\n"
+        return Response(body, mimetype="text/plain")
+
+    @app.get("/sitemap.xml")
+    def sitemap_xml() -> Response:
+        endpoints = ["index", "lines", "stops", "schedule"]
+        if _map_months():
+            endpoints.append("route_map")
+        if current_app.config["ZTM_PLANNER_PATH"].is_file():
+            endpoints.append("planner_page")
+        endpoints.append("status")
+        entries = "\n".join(f"  <url><loc>{escape(_public_url(endpoint))}</loc></url>" for endpoint in endpoints)
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            f"{entries}\n"
+            "</urlset>\n"
+        )
+        return Response(body, mimetype="application/xml")
 
 
 def _add_status_routes(app: Flask) -> None:
@@ -579,6 +632,19 @@ def _selected_mode(value: str | None) -> str | None:
 
 def _selected_date_arg() -> str | None:
     return request.args.get("date")
+
+
+def _public_base_url() -> str:
+    configured = current_app.config["ZTM_PUBLIC_BASE_URL"]
+    if configured:
+        return str(configured)
+    return request.url_root.rstrip("/")
+
+
+def _public_url(endpoint: str, **values: object) -> str:
+    if endpoint in {"index", "lines", "stops", "schedule"} and "window" not in values:
+        values["window"] = None
+    return f"{_public_base_url()}{url_for(endpoint, **values)}"
 
 
 def _scope_href(window: str) -> str:

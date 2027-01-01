@@ -78,6 +78,9 @@ TEXT: dict[str, dict[str, object]] = {
         "live_previous": "on previous trip",
         "live_previous_late": "previous trip, +{n} min",
         "map_label": "Map of this connection, with where the next vehicle is now",
+        "page_title": "Planner · ZTM delays",
+        "page_description": "Warsaw transit planner with live positions and expected delays.",
+        "route_description": "Warsaw transit: {origin} → {destination}.",
     },
     "pl": {
         "from": "Skąd",
@@ -145,6 +148,9 @@ TEXT: dict[str, dict[str, object]] = {
         "live_previous": "poprzedni kurs",
         "live_previous_late": "poprzedni kurs, +{n} min",
         "map_label": "Mapa połączenia i miejsce, w którym jest teraz najbliższy pojazd",
+        "page_title": "Planer · ZTM delays",
+        "page_description": "Planer ZTM Warszawa z pozycjami na żywo i prognozą opóźnień.",
+        "route_description": "Połączenia ZTM: {origin} → {destination}.",
     },
 }
 

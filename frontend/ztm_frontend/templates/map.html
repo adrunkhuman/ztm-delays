@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
-{% block title %}map · ZTM delays{% endblock %}
+{% block title %}Map · ZTM delays{% endblock %}
+{% block meta_description %}Net bus and tram delay change between consecutive stops in Warsaw.{% endblock %}
+{% block canonical_url %}{{ public_url('route_map') }}{% endblock %}
 
 {% block body %}
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.0/dist/maplibre-gl.css">

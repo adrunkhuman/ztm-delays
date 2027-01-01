@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 
-{% block title %}planner · ZTM delays{% endblock %}
+{% block title %}{%- if origin and destination -%}{{ origin.name }} → {{ destination.name }} · ZTM delays{%- else -%}{{ t.page_title }}{%- endif -%}{% endblock %}
+{% block meta_description %}{%- if origin and destination -%}{{ t.route_description.format(origin=origin.name, destination=destination.name) }}{%- else -%}{{ t.page_description }}{%- endif -%}{% endblock %}
+{% block canonical_url %}{{ public_url('planner_page') }}{% endblock %}
 
 {% block nav_actions %}
   {% include "_planner_lang.html" %}
