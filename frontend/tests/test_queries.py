@@ -678,10 +678,11 @@ def test_hour_bars_mark_pending_overnight_only_on_latest_day(tmp_path: Path) -> 
             create table mart_hour_window_summary as
             select * from (
                 values
-                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 3, 23, 17.0, true),
-                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 23, 19, 18.0, true),
-                    ('mode', 'bus', 'bus', 'day', '2026-12-22', date '2026-12-22', 3, 23, 44.0, true),
-                    ('mode', 'bus', 'bus', 'month', '2026-12', date '2026-12-23', 3, 23, 30.0, true)
+                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 3, 0, 17.0, true),
+                    ('mode', 'bus', 'bus', 'day', '2026-12-23', date '2026-12-23', 23, 20, 18.0, true),
+                    ('mode', 'bus', 'bus', 'day', '2026-12-22', date '2026-12-22', 3, 0, 44.0, true),
+                    ('mode', 'bus', 'bus', 'day', '2026-12-22', date '2026-12-22', 3, 24, 500.0, true),
+                    ('mode', 'bus', 'bus', 'month', '2026-12', date '2026-12-23', 3, 0, 30.0, true)
             ) as rows(
                 entity_type, entity_id, mode, window_type, window_key, source_end_date,
                 local_hour, service_hour_index, median_delay_seconds, has_min_sample
@@ -697,7 +698,8 @@ def test_hour_bars_mark_pending_overnight_only_on_latest_day(tmp_path: Path) -> 
     prior_bars = widgets.hour_bars(prior_day, "mode", "bus")
     month_bars = widgets.hour_bars(latest_month, "mode", "bus")
 
-    assert latest_bars[0]["hour"] == 3 and latest_bars[0]["delay"] == 17  # noqa: PLR2004, PT018
-    assert [bar["hour"] for bar in latest_bars if bar["pending"]] == [0, 1, 2]
+    assert latest_bars[0]["service_hour"] == 3 and latest_bars[0]["delay"] == 17  # noqa: PLR2004, PT018
+    assert [bar["service_hour"] for bar in latest_bars if bar["pending"]] == list(range(24, 30))
+    assert prior_bars[0]["delay"] == 44 and prior_bars[24]["delay"] == 500  # noqa: PLR2004, PT018
     assert not any(bar["pending"] for bar in prior_bars)
     assert not any(bar["pending"] for bar in month_bars)

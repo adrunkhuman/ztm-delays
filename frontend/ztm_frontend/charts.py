@@ -5,8 +5,10 @@ from typing import Any
 
 ON_TIME_EARLY_SECONDS = -60
 ON_TIME_LATE_SECONDS = 180
-SERVICE_DAY_HOURS = (*range(3, 24), *range(3))
-OVERNIGHT_HOURS = frozenset(range(3))
+SERVICE_DAY_START_HOUR = 3
+LEGACY_SERVICE_DAY_START_HOUR = 4
+SERVICE_DAY_HOURS = tuple(range(SERVICE_DAY_START_HOUR, 30))
+OVERNIGHT_SERVICE_HOURS = frozenset(range(24, 30))
 HISTOGRAM_BUCKET_COUNT = 12
 HISTOGRAM_MAX_HEIGHT = 38
 HISTOGRAM_MINI_MAX_HEIGHT = 20
@@ -63,21 +65,29 @@ def delay_shape(
 
 
 def hour_bars_from_rows(rows: list[dict[str, Any]], *, pending_overnight: bool = False) -> list[dict[str, Any]]:
-    """Shape per-hour median delay rows into service-day ordered bars."""
-    delays_by_hour = {
-        int(row["local_hour"]): row.get("median_delay_seconds") for row in rows if row.get("has_min_sample")
-    }
+    """Shape per-hour median delay rows into service-day ordered bars (03:00 through 05:59 next day)."""
+    delays_by_service_hour: dict[int, Any] = {}
+    for row in rows:
+        if not row.get("has_min_sample"):
+            continue
+        service_hour = _row_service_hour(row)
+        if service_hour is not None:
+            delays_by_service_hour[service_hour] = row.get("median_delay_seconds")
     bars = []
-    for hour in SERVICE_DAY_HOURS:
-        delay = delays_by_hour.get(hour)
+    for service_hour in SERVICE_DAY_HOURS:
+        hour = service_hour % 24
+        overnight = service_hour in OVERNIGHT_SERVICE_HOURS
+        delay = delays_by_service_hour.get(service_hour)
         if delay is None:
             bars.append(
                 {
                     "hour": hour,
+                    "service_hour": service_hour,
+                    "overnight": overnight,
                     "delay": None,
                     "height": 0,
                     "tone": "empty",
-                    "pending": pending_overnight and hour in OVERNIGHT_HOURS,
+                    "pending": pending_overnight and overnight,
                 }
             )
             continue
@@ -85,6 +95,8 @@ def hour_bars_from_rows(rows: list[dict[str, Any]], *, pending_overnight: bool =
         bars.append(
             {
                 "hour": hour,
+                "service_hour": service_hour,
+                "overnight": overnight,
                 "delay": rounded,
                 "height": _bar_height(rounded),
                 "tone": _delay_tone(rounded),
@@ -92,6 +104,22 @@ def hour_bars_from_rows(rows: list[dict[str, Any]], *, pending_overnight: bool =
             }
         )
     return bars
+
+
+def _row_service_hour(row: dict[str, Any]) -> int | None:
+    """Resolve service-day hour (3..29) across current (03-based) and unbackfilled legacy (04-based) partitions."""
+    local_hour = row.get("local_hour")
+    if local_hour is None:
+        return None
+    hour = int(local_hour)
+    index = row.get("service_hour_index")
+    if index is not None:
+        idx = int(index)
+        if (idx + SERVICE_DAY_START_HOUR) % 24 == hour:
+            return idx + SERVICE_DAY_START_HOUR
+        if (idx + LEGACY_SERVICE_DAY_START_HOUR) % 24 == hour:
+            return idx + LEGACY_SERVICE_DAY_START_HOUR
+    return hour if hour >= SERVICE_DAY_START_HOUR else hour + 24
 
 
 def week_bars_from_rows(rows: list[dict[str, Any]], selected_date: str) -> list[dict[str, Any]]:

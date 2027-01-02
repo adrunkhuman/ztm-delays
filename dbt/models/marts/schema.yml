@@ -1056,6 +1056,65 @@ unit_tests:
         - {entity_type: stop_post, entity_id: stop-1, universe_type: all_observed, window_type: day, arrival_count: 1, late_count: 1}
         - {entity_type: mode, entity_id: bus, universe_type: all_observed, window_type: weekdays, arrival_count: 99, late_count: 9}
 
+  - name: mart_hour_window_summary_separates_early_morning_from_next_morning_overnight_hours
+    model: mart_hour_window_summary
+    overrides:
+      vars:
+        processing_date: '2026-12-31'
+      macros:
+        serving_window_service_date_filter: 'true'
+    given:
+      - input: ref('int_serving_window_arrival')
+        format: sql
+        rows: |
+          select date '2026-12-31' as service_date, date '2026-12-31' as gps_date,
+              farm_fingerprint('s|t1|1') as trip_key, farm_fingerprint('s|t1') as universe_trip_key,
+              farm_fingerprint('v1') as schedule_version_key, 'bus' as mode,
+              '738' as line, '738' as route_short_name, 0 as direction_id, 'A' as trip_headsign,
+              'g1' as stop_group_id, 'G1' as stop_group_name, 's1' as stop_id, 'S1' as stop_name,
+              1 as stop_sequence, 'weekday' as schedule_day_type,
+              timestamp '2026-12-31 03:00:00+01' as hour_bracket, 30 as delay_seconds
+          union all
+          select date '2026-12-31', date '2027-01-01',
+              farm_fingerprint('s|t2|2'), farm_fingerprint('s|t2'),
+              farm_fingerprint('v1'), 'bus',
+              'N01', 'N01', 0, 'B',
+              'g1', 'G1', 's1', 'S1',
+              1, 'weekday',
+              timestamp '2027-01-01 03:00:00+01', 500
+          union all
+          select date '2026-12-31', date '2027-01-01',
+              farm_fingerprint('s|t3|2'), farm_fingerprint('s|t3'),
+              farm_fingerprint('v1'), 'bus',
+              'N01', 'N01', 0, 'B',
+              'g1', 'G1', 's1', 'S1',
+              2, 'weekday',
+              timestamp '2027-01-01 05:00:00+01', 420
+      - input: ref('dim_serving_window_date')
+        format: sql
+        rows: |
+          select 'day' as window_type, '2026-12-31' as window_key,
+              date '2026-12-31' as source_end_date, date '2026-12-31' as service_date
+      - input: ref('dim_schedule_version')
+        format: sql
+        rows: |
+          select 'v1' as schedule_version_id, date '2026-12-01' as valid_from_date,
+              cast(null as date) as valid_to_date
+    expect:
+      rows:
+        - {entity_type: mode, entity_id: bus, mode: bus, window_type: day, local_hour: 3, service_hour_index: 0, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 30.0}
+        - {entity_type: mode, entity_id: bus, mode: bus, window_type: day, local_hour: 3, service_hour_index: 24, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 500.0}
+        - {entity_type: mode, entity_id: bus, mode: bus, window_type: day, local_hour: 5, service_hour_index: 26, hour_bracket_label: '05', arrival_count: 1, median_delay_seconds: 420.0}
+        - {entity_type: line, entity_id: '738', mode: bus, window_type: day, local_hour: 3, service_hour_index: 0, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 30.0}
+        - {entity_type: line, entity_id: N01, mode: bus, window_type: day, local_hour: 3, service_hour_index: 24, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 500.0}
+        - {entity_type: line, entity_id: N01, mode: bus, window_type: day, local_hour: 5, service_hour_index: 26, hour_bracket_label: '05', arrival_count: 1, median_delay_seconds: 420.0}
+        - {entity_type: stop_group, entity_id: g1, mode: bus, window_type: day, local_hour: 3, service_hour_index: 0, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 30.0}
+        - {entity_type: stop_group, entity_id: g1, mode: bus, window_type: day, local_hour: 3, service_hour_index: 24, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 500.0}
+        - {entity_type: stop_group, entity_id: g1, mode: bus, window_type: day, local_hour: 5, service_hour_index: 26, hour_bracket_label: '05', arrival_count: 1, median_delay_seconds: 420.0}
+        - {entity_type: stop_post, entity_id: s1, mode: bus, window_type: day, local_hour: 3, service_hour_index: 0, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 30.0}
+        - {entity_type: stop_post, entity_id: s1, mode: bus, window_type: day, local_hour: 3, service_hour_index: 24, hour_bracket_label: '03', arrival_count: 1, median_delay_seconds: 500.0}
+        - {entity_type: stop_post, entity_id: s1, mode: bus, window_type: day, local_hour: 5, service_hour_index: 26, hour_bracket_label: '05', arrival_count: 1, median_delay_seconds: 420.0}
+
   - name: mart_mode_window_summary_uses_ztm_delay_boundaries
     model: mart_mode_window_summary
     overrides:

@@ -20,7 +20,11 @@ with base as (
         windows.source_end_date,
         arrivals.*,
         extract(hour from arrivals.hour_bracket at time zone 'Europe/Warsaw') as local_hour,
-        mod(extract(hour from arrivals.hour_bracket at time zone 'Europe/Warsaw') + 21, 24) as service_hour_index
+        datetime_diff(
+            datetime(arrivals.hour_bracket, 'Europe/Warsaw'),
+            datetime(arrivals.service_date),
+            hour
+        ) - 3 as service_hour_index
     from {{ ref('int_serving_window_arrival') }} as arrivals
     inner join {{ ref('dim_serving_window_date') }} as windows
         on arrivals.service_date = windows.service_date
@@ -51,7 +55,7 @@ entities as (
 keyed as (
     select
         *,
-        to_json_string(struct(entity_type, entity_id, mode, window_type, window_key, local_hour)) as grain_key
+        to_json_string(struct(entity_type, entity_id, mode, window_type, window_key, service_hour_index)) as grain_key
     from entities
 ),
 

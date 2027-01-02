@@ -304,18 +304,24 @@ def test_daily_values_table_replaces_per_point_keyboard_stops() -> None:
     assert "<td>2026-07-28</td><td>+1s</td>" in table
 
 
-def test_hour_bars_order_from_03_to_02_and_mark_pending_overnight() -> None:
+def test_hour_bars_order_from_03_to_next_day_05_and_mark_pending_overnight() -> None:
     rows = [
-        {"local_hour": 3, "median_delay_seconds": 17.0, "has_min_sample": True},
-        {"local_hour": 23, "median_delay_seconds": 18.0, "has_min_sample": True},
+        {"local_hour": 3, "service_hour_index": 0, "median_delay_seconds": 17.0, "has_min_sample": True},
+        {"local_hour": 23, "service_hour_index": 20, "median_delay_seconds": 18.0, "has_min_sample": True},
+        {"local_hour": 3, "service_hour_index": 24, "median_delay_seconds": 500.0, "has_min_sample": True},
+        {"local_hour": 5, "service_hour_index": 26, "median_delay_seconds": 420.0, "has_min_sample": True},
     ]
-    latest_bars = charts.hour_bars_from_rows(rows, pending_overnight=True)
+    latest_bars = charts.hour_bars_from_rows(rows[:2], pending_overnight=True)
     settled_bars = charts.hour_bars_from_rows(rows, pending_overnight=False)
 
-    assert [bar["hour"] for bar in latest_bars] == [*range(3, 24), 0, 1, 2]
+    assert [bar["service_hour"] for bar in latest_bars] == list(range(3, 30))
+    assert [bar["hour"] for bar in latest_bars] == [*range(3, 24), *range(6)]
     assert latest_bars[0]["delay"] == 17  # noqa: PLR2004
     assert latest_bars[20]["delay"] == 18  # noqa: PLR2004
-    assert [bar["hour"] for bar in latest_bars if bar["pending"]] == [0, 1, 2]
+    assert [bar["service_hour"] for bar in latest_bars if bar["pending"]] == list(range(24, 30))
+    assert settled_bars[0]["delay"] == 17  # noqa: PLR2004
+    assert settled_bars[24]["delay"] == 500  # noqa: PLR2004
+    assert settled_bars[26]["delay"] == 420  # noqa: PLR2004
     assert not any(bar["pending"] for bar in settled_bars)
 
     app = create_app()
@@ -325,12 +331,29 @@ def test_hour_bars_order_from_03_to_02_and_mark_pending_overnight() -> None:
         settled_html = str(widgets.hour_bars(settled_bars))
 
     assert (
-        "<span>03</span><span>07</span><span>11</span><span>15</span><span>19</span><span>23</span><span>02</span>"
+        "<span>03</span><span>08</span><span>12</span><span>16</span><span>20</span><span>00</span><span>05</span>"
         in latest_html
     )
     assert 'title="03 · +17s"' in latest_html
     assert 'title="04 · n/a"' in latest_html
-    assert 'title="00 · overnight settles next run"' in latest_html
-    assert 'title="02 · overnight settles next run"' in latest_html
-    assert 'title="00 · n/a"' in settled_html
+    assert 'title="00 (+1d) · overnight settles next run"' in latest_html
+    assert 'title="05 (+1d) · overnight settles next run"' in latest_html
+    assert 'title="03 (+1d) · +500s"' in settled_html
+    assert 'title="05 (+1d) · +420s"' in settled_html
     assert "overnight settles next run" not in settled_html
+
+
+def test_hour_bars_decode_legacy_04_based_partitions_without_shift() -> None:
+    legacy_rows = [
+        {"local_hour": 4, "service_hour_index": 0, "median_delay_seconds": 53.0, "has_min_sample": True},
+        {"local_hour": 23, "service_hour_index": 19, "median_delay_seconds": 31.0, "has_min_sample": True},
+        {"local_hour": 0, "service_hour_index": 20, "median_delay_seconds": 114.0, "has_min_sample": True},
+        {"local_hour": 3, "service_hour_index": 23, "median_delay_seconds": 443.0, "has_min_sample": True},
+    ]
+    bars = charts.hour_bars_from_rows(legacy_rows, pending_overnight=False)
+
+    assert bars[0]["delay"] is None  # service_hour 3 was not separated in legacy partitions
+    assert bars[1]["service_hour"] == 4 and bars[1]["delay"] == 53  # noqa: PLR2004, PT018
+    assert bars[20]["service_hour"] == 23 and bars[20]["delay"] == 31  # noqa: PLR2004, PT018
+    assert bars[21]["service_hour"] == 24 and bars[21]["delay"] == 114  # noqa: PLR2004, PT018
+    assert bars[24]["service_hour"] == 27 and bars[24]["delay"] == 443  # noqa: PLR2004, PT018
