@@ -286,6 +286,11 @@ models:
         tests:
           - not_null:
               config: *source_end_date_filter
+      - name: service_hour_index
+        description: Hours since 03:00 on service_date (0..26 for normal 03:00–29:59 service; separates early 03–05 from next-morning 03–05).
+        tests:
+          - not_null:
+              config: *source_end_date_filter
 
   - name: mart_entity_daily_summary
     description: Plain daily entity median-delay table for seven-day frontend bars.

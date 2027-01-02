@@ -136,7 +136,7 @@ def hour_bars(scope: WindowScope, entity_type: str, entity_id: str | None) -> li
     rows = fetch_all(
         scope.db_path,
         """
-        select local_hour, median_delay_seconds, has_min_sample
+        select local_hour, service_hour_index, median_delay_seconds, has_min_sample
         from mart_hour_window_summary
         where window_type = ? and window_key = ? and source_end_date = cast(? as date)
           and entity_type = ?
